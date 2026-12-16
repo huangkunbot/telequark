@@ -1,4 +1,4 @@
-"""Concurrent Telegram channel + optional PanSou search with smart season matching and live Quark check."""
+"""BYO search providers (PanSou API, Custom JSON API, and user-configured Telegram channels)."""
 
 from __future__ import annotations
 
@@ -49,6 +49,18 @@ class SearchResult:
     item_count: int = 0
     preview: str = ""
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pwd_id": self.pwd_id,
+            "share_url": self.share_url,
+            "title": self.title,
+            "date": self.date,
+            "channel": self.channel,
+            "relevance": self.relevance,
+            "item_count": self.item_count,
+            "preview": self.preview,
+        }
+
 
 def strip_html(raw: str) -> str:
     raw = re.sub(r"<br\s*/?>", "\n", raw)
@@ -69,19 +81,11 @@ def clean_post_title(text: str, fallback: str) -> str:
 
 
 def parse_query(keyword: str) -> tuple[str, str | None]:
-    """Split a query into (base_title, optional_season_number).
-
-    Examples:
-        '现在就出发 4'     -> ('现在就出发', '4')
-        '现在就出发第四季'  -> ('现在就出发', '4')
-        '现在就出发 S04'   -> ('现在就出发', '4')
-        '大侦探'           -> ('大侦探', None)
-    """
+    """Split a query into (base_title, optional_season_number)."""
     kw = keyword.strip()
     if not kw:
         return "", None
 
-    # Match trailing season patterns: 第4季 / 第四季 / S04 / S4 / 4
     m = re.search(
         r"(?:\s+|(?<=[\u4e00-\u9fff]))(?:第\s*(1[0-2]|[1-9]|十[一二]?|[一二三四五六七八九])\s*[季部]|[sS]0?([1-9]|1[0-2])|(1[0-2]|[1-9]))\s*$",
         kw,
@@ -98,7 +102,6 @@ def parse_query(keyword: str) -> tuple[str, str | None]:
 
 
 def season_matches_text(season_num: str, text: str) -> bool:
-    """Return True if text mentions the requested season in Arabic, Chinese, or S0X format."""
     cn = _NUM_TO_CN.get(season_num, "")
     patterns = [
         rf"第\s*{re.escape(season_num)}\s*[季部]",
@@ -121,7 +124,6 @@ def compute_relevance(keyword: str, title: str, plain_text: str) -> int:
     t_low = title.lower()
     p_low = plain_text.lower()
 
-    # Base title MUST match strongly to prevent Telegram fuzzy noise
     base_score = 0
     if kw in t_low:
         base_score = 4
@@ -154,7 +156,6 @@ def compute_relevance(keyword: str, title: str, plain_text: str) -> int:
 def parse_channel_html(
     html_text: str, ch_name: str, keyword: str
 ) -> list[SearchResult]:
-    """Extract Quark share results from a Telegram web channel search page."""
     results: list[SearchResult] = []
     blocks = html_text.split("tgme_widget_message_wrap")
     for blk in blocks[1:]:
@@ -223,16 +224,60 @@ def search_single_channel(
         return []
 
 
-def search_pansou(
-    pansou_url: str,
-    keyword: str,
-    *,
-    timeout: int = 12,
-) -> list[SearchResult]:
-    """Query an optional PanSou API server (fish2018/pansou) for Quark links."""
+def _parse_generic_json_items(payload: Any, keyword: str, default_source: str) -> list[SearchResult]:
+    """Extract Quark links from PanSou or custom JSON search API responses."""
+    results: list[SearchResult] = []
+    items: list[dict[str, Any]] = []
+
+    if isinstance(payload, list):
+        items = [x for x in payload if isinstance(x, dict)]
+    elif isinstance(payload, dict):
+        data = payload.get("data", payload)
+        if isinstance(data, list):
+            items = [x for x in data if isinstance(x, dict)]
+        elif isinstance(data, dict):
+            merged = data.get("merged_by_type", {})
+            if isinstance(merged, dict) and isinstance(merged.get("quark"), list):
+                items.extend(x for x in merged["quark"] if isinstance(x, dict))
+            for key in ("results", "items", "list"):
+                if isinstance(data.get(key), list):
+                    items.extend(x for x in data[key] if isinstance(x, dict))
+
+    for entry in items:
+        raw_url = str(entry.get("url") or entry.get("link") or entry.get("share_url") or "")
+        m_url = re.search(r"https?://pan\.quark\.cn/s/([A-Za-z0-9]+)", raw_url)
+        if not m_url:
+            continue
+        pwd_id = m_url.group(1)
+        share_url = f"https://pan.quark.cn/s/{pwd_id}"
+        pwd = str(entry.get("password") or entry.get("pwd") or "").strip()
+        if pwd and "pwd=" not in share_url:
+            share_url += f"?pwd={pwd}"
+        title = str(
+            entry.get("note") or entry.get("title") or entry.get("name") or keyword
+        ).strip()[:65]
+        raw_dt = str(entry.get("datetime") or entry.get("date") or entry.get("time") or "")
+        m_date = re.search(r"([0-9]{4}-[0-9]{2}-[0-9]{2})", raw_dt)
+        post_date = m_date.group(1) if m_date else "0000-00-00"
+        rel = compute_relevance(keyword, title, title)
+        if rel <= 0:
+            continue
+        results.append(
+            SearchResult(
+                pwd_id=pwd_id,
+                share_url=share_url,
+                title=title,
+                date=post_date,
+                channel=str(entry.get("source") or entry.get("channel") or default_source),
+                relevance=rel,
+            )
+        )
+    return results
+
+
+def search_pansou(pansou_url: str, keyword: str, *, timeout: int = 12) -> list[SearchResult]:
     if not pansou_url:
         return []
-    results: list[SearchResult] = []
     base, _ = parse_query(keyword)
     q = base or keyword
     try:
@@ -244,47 +289,35 @@ def search_pansou(
         )
         if resp.status_code != 200:
             return []
-        payload = resp.json()
-        data = payload.get("data", payload) if isinstance(payload, dict) else {}
-
-        items: list[dict[str, Any]] = []
-        if isinstance(data, dict):
-            merged = data.get("merged_by_type", {})
-            if isinstance(merged, dict) and isinstance(merged.get("quark"), list):
-                items.extend(merged["quark"])
-            elif isinstance(data.get("results"), list):
-                items.extend(data["results"])
-
-        for entry in items:
-            raw_url = str(entry.get("url") or entry.get("link") or "")
-            m_url = re.search(r"https?://pan\.quark\.cn/s/([A-Za-z0-9]+)", raw_url)
-            if not m_url:
-                continue
-            pwd_id = m_url.group(1)
-            share_url = f"https://pan.quark.cn/s/{pwd_id}"
-            pwd = str(entry.get("password") or entry.get("pwd") or "").strip()
-            if pwd:
-                share_url += f"?pwd={pwd}"
-            title = str(entry.get("note") or entry.get("title") or keyword).strip()[:65]
-            raw_dt = str(entry.get("datetime") or entry.get("time") or "")
-            m_date = re.search(r"([0-9]{4}-[0-9]{2}-[0-9]{2})", raw_dt)
-            post_date = m_date.group(1) if m_date else "0000-00-00"
-            rel = compute_relevance(keyword, title, title)
-            if rel <= 0:
-                continue
-            results.append(
-                SearchResult(
-                    pwd_id=pwd_id,
-                    share_url=share_url,
-                    title=title,
-                    date=post_date,
-                    channel=str(entry.get("source") or "PanSou"),
-                    relevance=rel,
-                )
-            )
+        return _parse_generic_json_items(resp.json(), keyword, "PanSou")
     except Exception as exc:
         logger.warning("PanSou search failed: %s", exc)
-    return results
+        return []
+
+
+def search_custom_api(custom_url: str, keyword: str, *, timeout: int = 12) -> list[SearchResult]:
+    """Query a user-supplied custom JSON search endpoint (supports {keyword} placeholder)."""
+    if not custom_url:
+        return []
+    base, _ = parse_query(keyword)
+    q = base or keyword
+    encoded = urllib.parse.quote(q)
+    if "{keyword}" in custom_url:
+        url = custom_url.replace("{keyword}", encoded)
+        params = None
+    else:
+        url = custom_url
+        params = {"q": q, "keyword": q}
+    try:
+        resp = requests.get(
+            url, params=params, headers={"User-Agent": USER_AGENT}, timeout=timeout
+        )
+        if resp.status_code != 200:
+            return []
+        return _parse_generic_json_items(resp.json(), keyword, "自定义源")
+    except Exception as exc:
+        logger.warning("Custom search API failed: %s", exc)
+        return []
 
 
 def search_quark_links(
@@ -294,12 +327,12 @@ def search_quark_links(
     quark_client: QuarkClient | None = None,
     channel_base: str = "https://telegram.me/s",
     pansou_url: str = "",
+    custom_search_url: str = "",
     proxies: dict[str, str] | None = None,
     max_results: int = 6,
 ) -> list[SearchResult]:
-    """Search channels (+ optional PanSou) concurrently, rank by relevance & recency, and verify live."""
+    """Search user-configured providers concurrently, rank by relevance & recency, and verify live."""
     base, season_num = parse_query(keyword)
-    # Query Telegram channels with base title when season suffix exists so '4' matches '第四季' too
     tg_query = base if (season_num and base) else keyword
 
     raw: list[SearchResult] = []
@@ -317,10 +350,11 @@ def search_quark_links(
         ]
         if pansou_url:
             futs.append(ex.submit(search_pansou, pansou_url, keyword))
+        if custom_search_url:
+            futs.append(ex.submit(search_custom_api, custom_search_url, keyword))
         for fut in concurrent.futures.as_completed(futs):
             raw.extend(fut.result())
 
-    # Deduplicate by pwd_id keeping highest relevance / newest post
     dedup: dict[str, SearchResult] = {}
     for item in raw:
         prev = dedup.get(item.pwd_id)

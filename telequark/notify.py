@@ -1,4 +1,4 @@
-"""Notification helpers (Bark + Telegram)."""
+"""Multi-channel notification helpers (Bark, Feishu Webhook, DingTalk Webhook, Telegram)."""
 
 from __future__ import annotations
 
@@ -15,12 +15,16 @@ class Notifier:
         self,
         *,
         bark_url: str = "",
+        feishu_webhook_url: str = "",
+        dingtalk_webhook_url: str = "",
         tg_bot_token: str = "",
         tg_chat_ids: set[int] | None = None,
         tg_api_base: str = "https://api.telegram.org",
         proxies: dict[str, str] | None = None,
     ) -> None:
         self.bark_url = bark_url.rstrip("/")
+        self.feishu_webhook_url = feishu_webhook_url.strip()
+        self.dingtalk_webhook_url = dingtalk_webhook_url.strip()
         self.tg_bot_token = tg_bot_token
         self.tg_chat_ids = tg_chat_ids or set()
         self.tg_api_base = tg_api_base.rstrip("/")
@@ -39,6 +43,34 @@ class Notifier:
             return resp.status_code == 200
         except Exception as exc:
             logger.warning("Bark notification failed: %s", exc)
+            return False
+
+    def send_feishu_webhook(self, title: str, body: str) -> bool:
+        if not self.feishu_webhook_url:
+            return False
+        try:
+            resp = requests.post(
+                self.feishu_webhook_url,
+                json={"msg_type": "text", "content": {"text": f"【{title}】\n{body}"}},
+                timeout=10,
+            )
+            return resp.status_code == 200
+        except Exception as exc:
+            logger.warning("Feishu webhook notification failed: %s", exc)
+            return False
+
+    def send_dingtalk_webhook(self, title: str, body: str) -> bool:
+        if not self.dingtalk_webhook_url:
+            return False
+        try:
+            resp = requests.post(
+                self.dingtalk_webhook_url,
+                json={"msgtype": "text", "text": {"content": f"【{title}】\n{body}"}},
+                timeout=10,
+            )
+            return resp.status_code == 200
+        except Exception as exc:
+            logger.warning("DingTalk webhook notification failed: %s", exc)
             return False
 
     def send_telegram(self, text: str) -> bool:
@@ -67,4 +99,6 @@ class Notifier:
 
     def send_all(self, title: str, body: str, tg_html: str | None = None) -> None:
         self.send_bark(title, body)
+        self.send_feishu_webhook(title, body)
+        self.send_dingtalk_webhook(title, body)
         self.send_telegram(tg_html or f"<b>{title}</b>\n{body}")

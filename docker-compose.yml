@@ -3,6 +3,8 @@ services:
     image: ghcr.io/huangkunbot/telequark:latest
     container_name: telequark
     restart: unless-stopped
+    ports:
+      - "5080:5080"
     env_file:
       - .env
     volumes:
