@@ -26,6 +26,7 @@ def _make_settings(data_dir: Path) -> Settings:
         web_enabled=True,
         web_host="0.0.0.0",
         web_port=5080,
+        web_admin_user="admin",
         web_password="secret",
         pansou_url="",
         custom_search_url="",

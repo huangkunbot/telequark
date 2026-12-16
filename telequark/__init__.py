@@ -1,3 +1,3 @@
-"""TeleQuark - All-in-one Quark Netdisk search, transfer & auto-follow tool (Web / Feishu / DingTalk / Telegram)."""
+"""TeleQuark - All-in-one Quark Netdisk discover, search, transfer & auto-follow tool."""
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"

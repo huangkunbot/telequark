@@ -1,10 +1,13 @@
-"""Configuration and persistent JSON state management for TeleQuark."""
+"""Configuration, persistent JSON state, and multi-user account management for TeleQuark."""
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import threading
 import time
 from dataclasses import dataclass
@@ -12,7 +15,6 @@ from pathlib import Path
 from typing import Any
 
 # Intentionally empty: TeleQuark ships with NO built-in resource channels or piracy sites.
-# Users configure their own search sources (PanSou, custom search API, channels, or direct links).
 DEFAULT_CHANNELS: list[dict[str, Any]] = []
 
 DEFAULT_EXCLUDE_KEYWORDS = ["纯享", "花絮", "预告", "先导", "推广", "加群", "公众号", "二维码"]
@@ -37,6 +39,23 @@ def _parse_str_set(val: str | None) -> set[str]:
     return {x.strip() for x in re.split(r"[,，\s]+", val.strip()) if x.strip()}
 
 
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 200_000)
+    return f"pbkdf2_sha256${salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        scheme, salt, hex_dk = stored_hash.split("$", 2)
+        if scheme != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 200_000)
+        return hmac.compare_digest(dk.hex(), hex_dk)
+    except Exception:
+        return False
+
+
 @dataclass
 class Settings:
     # Core & storage
@@ -50,10 +69,11 @@ class Settings:
     max_search_results: int
     notify_on_no_update: bool
 
-    # Built-in Web UI (domestic direct, zero proxy)
+    # Built-in Web UI (domestic direct, multi-user RBAC)
     web_enabled: bool
     web_host: str
     web_port: int
+    web_admin_user: str
     web_password: str
 
     # Search providers (all BYO / optional)
@@ -68,13 +88,13 @@ class Settings:
     tg_chat_ids: set[int]
     tg_api_base: str
 
-    # Optional Feishu Bot (WebSocket long connection, no public IP needed)
+    # Optional Feishu Bot (WebSocket long connection)
     feishu_app_id: str
     feishu_app_secret: str
     feishu_allowed_users: set[str]
     feishu_webhook_url: str
 
-    # Optional DingTalk Bot (Stream long connection, no public IP needed)
+    # Optional DingTalk Bot (Stream long connection)
     dingtalk_client_id: str
     dingtalk_client_secret: str
     dingtalk_allowed_users: set[str]
@@ -125,6 +145,7 @@ class Settings:
             web_enabled=_parse_bool(os.environ.get("WEB_ENABLED"), True),
             web_host=os.environ.get("WEB_HOST", "0.0.0.0").strip() or "0.0.0.0",
             web_port=int(os.environ.get("WEB_PORT", "5080")),
+            web_admin_user=os.environ.get("WEB_ADMIN_USER", "admin").strip() or "admin",
             web_password=os.environ.get("WEB_PASSWORD", "").strip(),
             pansou_url=os.environ.get("PANSOU_URL", "").strip().rstrip("/"),
             custom_search_url=os.environ.get("CUSTOM_SEARCH_URL", "").strip(),
@@ -153,34 +174,49 @@ class Settings:
 
 
 class StateStore:
-    """Thread-safe JSON persistence for cookie, tasks, search overrides, and channels."""
+    """Thread-safe JSON persistence for cookie, tasks, search overrides, channels, and family accounts."""
 
-    def __init__(self, data_dir: Path, initial_cookie: str = "") -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        initial_cookie: str = "",
+        *,
+        admin_user: str = "admin",
+        admin_password: str = "",
+    ) -> None:
         self.data_dir = data_dir
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.state_file = self.data_dir / "state.json"
         self.channels_file = self.data_dir / "channels.json"
         self._lock = threading.RLock()
-        self._init_files(initial_cookie)
+        self._init_files(initial_cookie, admin_user, admin_password)
 
-    def _init_files(self, initial_cookie: str) -> None:
+    def _init_files(self, initial_cookie: str, admin_user: str, admin_password: str) -> None:
         with self._lock:
             if not self.state_file.exists():
-                self._write_json(
-                    self.state_file,
-                    {
-                        "cookie": initial_cookie,
-                        "tasks": [],
-                        "last_sign_date": "",
-                        "pansou_url": "",
-                        "custom_search_url": "",
-                    },
-                )
-            elif initial_cookie:
+                data: dict[str, Any] = {
+                    "cookie": initial_cookie,
+                    "tasks": [],
+                    "users": [],
+                    "last_sign_date": "",
+                    "pansou_url": "",
+                    "custom_search_url": "",
+                }
+                self._write_json(self.state_file, data)
+            else:
                 data = self._read_json(self.state_file, {})
-                if not data.get("cookie"):
+                changed = False
+                if initial_cookie and not data.get("cookie"):
                     data["cookie"] = initial_cookie
+                    changed = True
+                if "users" not in data:
+                    data["users"] = []
+                    changed = True
+                if changed:
                     self._write_json(self.state_file, data)
+
+            if admin_password:
+                self.ensure_admin_user(admin_user, admin_password)
 
             if not self.channels_file.exists():
                 self._write_json(self.channels_file, list(DEFAULT_CHANNELS))
@@ -200,6 +236,168 @@ class StateStore:
             json.dump(data, f, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
 
+    # ---------- Multi-user management ----------
+
+    def ensure_admin_user(self, username: str, password: str) -> None:
+        uname = username.strip() or "admin"
+        with self._lock:
+            data = self._read_json(self.state_file, {"users": [], "tasks": []})
+            users = data.setdefault("users", [])
+            if any(u.get("role") == "admin" for u in users):
+                return
+            users.append(
+                {
+                    "username": uname,
+                    "display_name": "管理员",
+                    "role": "admin",
+                    "password_hash": hash_password(password),
+                    "enabled": True,
+                    "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            )
+            self._write_json(self.state_file, data)
+
+    def has_users(self) -> bool:
+        with self._lock:
+            data = self._read_json(self.state_file, {})
+            return bool(data.get("users"))
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with self._lock:
+            data = self._read_json(self.state_file, {})
+            safe: list[dict[str, Any]] = []
+            for u in data.get("users", []):
+                safe.append(
+                    {
+                        "username": u.get("username", ""),
+                        "display_name": u.get("display_name") or u.get("username", ""),
+                        "role": u.get("role", "member"),
+                        "enabled": bool(u.get("enabled", True)),
+                        "created_at": u.get("created_at", ""),
+                    }
+                )
+            return safe
+
+    def get_user(self, username: str) -> dict[str, Any] | None:
+        target = username.strip().lower()
+        for u in self.list_users():
+            if u["username"].lower() == target:
+                return u
+        return None
+
+    def authenticate_user(self, username: str, password: str) -> dict[str, Any] | None:
+        uname = (username or "").strip().lower()
+        with self._lock:
+            data = self._read_json(self.state_file, {})
+            users = data.get("users", [])
+            for u in users:
+                if not u.get("enabled", True):
+                    continue
+                u_name = str(u.get("username", "")).lower()
+                if (uname and u_name == uname) or (not uname and u.get("role") == "admin"):
+                    if verify_password(password, str(u.get("password_hash", ""))):
+                        return {
+                            "username": u["username"],
+                            "display_name": u.get("display_name") or u["username"],
+                            "role": u.get("role", "member"),
+                        }
+        return None
+
+    def create_user(
+        self,
+        username: str,
+        password: str,
+        *,
+        display_name: str = "",
+        role: str = "member",
+    ) -> tuple[bool, str]:
+        uname = username.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_\-\u4e00-\u9fff]{2,32}", uname):
+            return False, "用户名需为 2~32 位中英文、数字或下划线"
+        if len(password) < 4:
+            return False, "密码至少需要 4 位"
+        role_val = "admin" if role == "admin" else "member"
+
+        with self._lock:
+            data = self._read_json(self.state_file, {"users": [], "tasks": []})
+            users = data.setdefault("users", [])
+            if any(str(u.get("username", "")).lower() == uname.lower() for u in users):
+                return False, f"用户名 {uname} 已存在"
+            users.append(
+                {
+                    "username": uname,
+                    "display_name": (display_name or uname).strip()[:24],
+                    "role": role_val,
+                    "password_hash": hash_password(password),
+                    "enabled": True,
+                    "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            )
+            self._write_json(self.state_file, data)
+            return True, f"已创建账号 {uname}"
+
+    def update_user(
+        self,
+        username: str,
+        *,
+        password: str | None = None,
+        display_name: str | None = None,
+        enabled: bool | None = None,
+        role: str | None = None,
+    ) -> tuple[bool, str]:
+        target = username.strip().lower()
+        with self._lock:
+            data = self._read_json(self.state_file, {"users": []})
+            users = data.get("users", [])
+            found = None
+            for u in users:
+                if str(u.get("username", "")).lower() == target:
+                    found = u
+                    break
+            if not found:
+                return False, f"未找到用户 {username}"
+
+            active_admins = [u for u in users if u.get("role") == "admin" and u.get("enabled", True)]
+            is_last_admin = found in active_admins and len(active_admins) == 1
+
+            if enabled is False and is_last_admin:
+                return False, "不能禁用最后一个管理员账号"
+            if role == "member" and is_last_admin:
+                return False, "不能降级最后一个管理员账号"
+
+            if password is not None and password != "":
+                if len(password) < 4:
+                    return False, "新密码至少需要 4 位"
+                found["password_hash"] = hash_password(password)
+            if display_name is not None and display_name.strip():
+                found["display_name"] = display_name.strip()[:24]
+            if enabled is not None:
+                found["enabled"] = bool(enabled)
+            if role in {"admin", "member"}:
+                found["role"] = role
+
+            self._write_json(self.state_file, data)
+            return True, f"已更新账号 {found['username']}"
+
+    def delete_user(self, username: str, *, acting_user: str = "") -> tuple[bool, str]:
+        target = username.strip().lower()
+        if acting_user and target == acting_user.strip().lower():
+            return False, "不能删除当前正在登录的账号"
+        with self._lock:
+            data = self._read_json(self.state_file, {"users": []})
+            users = data.get("users", [])
+            found = next((u for u in users if str(u.get("username", "")).lower() == target), None)
+            if not found:
+                return False, f"未找到用户 {username}"
+            active_admins = [u for u in users if u.get("role") == "admin" and u.get("enabled", True)]
+            if found in active_admins and len(active_admins) == 1:
+                return False, "不能删除最后一个管理员账号"
+            data["users"] = [u for u in users if u is not found]
+            self._write_json(self.state_file, data)
+            return True, f"已删除账号 {found['username']}"
+
+    # ---------- Cookie, search sources, tasks & channels ----------
+
     def get_cookie(self, fallback: str = "") -> str:
         with self._lock:
             data = self._read_json(self.state_file, {})
@@ -210,7 +408,7 @@ class StateStore:
         if cleaned.lower().startswith("cookie:"):
             cleaned = cleaned[7:].strip()
         with self._lock:
-            data = self._read_json(self.state_file, {"tasks": [], "last_sign_date": ""})
+            data = self._read_json(self.state_file, {"tasks": [], "users": [], "last_sign_date": ""})
             data["cookie"] = cleaned
             self._write_json(self.state_file, data)
 
@@ -223,7 +421,7 @@ class StateStore:
 
     def set_search_urls(self, pansou_url: str | None = None, custom_search_url: str | None = None) -> None:
         with self._lock:
-            data = self._read_json(self.state_file, {"cookie": "", "tasks": [], "last_sign_date": ""})
+            data = self._read_json(self.state_file, {"cookie": "", "tasks": [], "users": [], "last_sign_date": ""})
             if pansou_url is not None:
                 data["pansou_url"] = pansou_url.strip().rstrip("/")
             if custom_search_url is not None:
@@ -237,7 +435,7 @@ class StateStore:
 
     def set_last_sign_date(self, date_str: str) -> None:
         with self._lock:
-            data = self._read_json(self.state_file, {"tasks": [], "cookie": ""})
+            data = self._read_json(self.state_file, {"tasks": [], "users": [], "cookie": ""})
             data["last_sign_date"] = date_str
             self._write_json(self.state_file, data)
 
@@ -246,9 +444,16 @@ class StateStore:
             data = self._read_json(self.state_file, {})
             return list(data.get("tasks", []))
 
-    def add_task(self, name: str, share_url: str, save_path: str) -> tuple[bool, str]:
+    def add_task(
+        self,
+        name: str,
+        share_url: str,
+        save_path: str,
+        *,
+        added_by: str = "admin",
+    ) -> tuple[bool, str]:
         with self._lock:
-            data = self._read_json(self.state_file, {"cookie": "", "tasks": [], "last_sign_date": ""})
+            data = self._read_json(self.state_file, {"cookie": "", "tasks": [], "users": [], "last_sign_date": ""})
             tasks = data.setdefault("tasks", [])
             for t in tasks:
                 if t.get("share_url") == share_url:
@@ -258,6 +463,7 @@ class StateStore:
                     "name": name,
                     "share_url": share_url,
                     "save_path": save_path,
+                    "added_by": added_by or "admin",
                     "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "enabled": True,
                 }
@@ -265,16 +471,27 @@ class StateStore:
             self._write_json(self.state_file, data)
             return True, "已加入每日追更列表"
 
-    def remove_task(self, index: int) -> tuple[bool, str]:
+    def remove_task(
+        self,
+        index: int,
+        *,
+        requester: str | None = None,
+        is_admin: bool = True,
+    ) -> tuple[bool, str]:
         with self._lock:
             data = self._read_json(self.state_file, {})
             tasks = data.get("tasks", [])
-            if 0 <= index < len(tasks):
-                removed = tasks.pop(index)
-                data["tasks"] = tasks
-                self._write_json(self.state_file, data)
-                return True, str(removed.get("name", ""))
-            return False, ""
+            if not (0 <= index < len(tasks)):
+                return False, "未找到该任务"
+            task = tasks[index]
+            if not is_admin:
+                owner = str(task.get("added_by") or "admin").lower()
+                if not requester or owner != requester.strip().lower():
+                    return False, "仅可删除自己添加的追更任务"
+            removed = tasks.pop(index)
+            data["tasks"] = tasks
+            self._write_json(self.state_file, data)
+            return True, str(removed.get("name", ""))
 
     def list_channels(self, enabled_only: bool = False) -> list[dict[str, Any]]:
         with self._lock:

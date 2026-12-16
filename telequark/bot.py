@@ -12,6 +12,7 @@ from typing import Any
 
 import requests
 
+from .discover import CATEGORIES, fetch_trending, resolve_category_from_text
 from .quark_client import QuarkAuthError, QuarkClient, sanitize_folder_name
 from .search import SearchResult
 from .service import TeleQuarkService, format_save_summary
@@ -102,6 +103,7 @@ class TeleQuarkBot:
     def register_commands(self) -> None:
         commands = [
             {"command": "start", "description": "使用说明"},
+            {"command": "hot", "description": "查看豆瓣热门综艺与影视推荐"},
             {"command": "tasks", "description": "查看/管理每日追更列表"},
             {"command": "run", "description": "立即运行全部追更任务"},
             {"command": "sign", "description": "夸克账号状态与每日签到"},
@@ -376,6 +378,7 @@ class TeleQuarkBot:
                 "1️⃣ <b>直接发片名/综艺名</b>（如 <code>现在就出发 4</code>）→ 搜可用夸克资源，点「⚡存一次」或「🔁加追更」\n"
                 "2️⃣ <b>直接转发夸克分享链接</b> → 同样一键转存或加追更\n\n"
                 "<b>常用命令：</b>\n"
+                "• /hot — 查看豆瓣热门综艺/电影/国产剧推荐\n"
                 "• /tasks — 查看或删除每日追更\n"
                 "• /run — 立即运行全部追更任务\n"
                 "• /sign — 查看夸克容量并每日签到\n"
@@ -384,6 +387,20 @@ class TeleQuarkBot:
                 "• /status — 查看运行状态\n\n"
                 f"📂 默认保存目录：<code>{html.escape(self.settings.save_base_dir)}/片名</code>",
             )
+        elif text.startswith("/hot"):
+            arg = text[4:].strip()
+            cat_key = resolve_category_from_text(arg)
+            cat_label = CATEGORIES[cat_key]["label"]
+            items = fetch_trending(cat_key, limit=10)
+            if not items:
+                self.send_msg(chat_id, f"😕 暂时拉取不到「{html.escape(cat_label)}」榜单，请稍后再试。")
+            else:
+                lines = [f"🔥 <b>豆瓣【{html.escape(cat_label)}】Top 10</b>\n"]
+                for i, it in enumerate(items, 1):
+                    rate = f" ⭐{html.escape(it['rate'])}" if it.get("rate") else ""
+                    lines.append(f"{i}. <code>{html.escape(it['title'])}</code>{rate}")
+                lines.append("\n💡 点击复制任意片名发给我即可搜索资源；支持 <code>/hot 电影</code>、<code>/hot 国产剧</code>、<code>/hot 动漫</code>")
+                self.send_msg(chat_id, "\n".join(lines))
         elif text.startswith("/tasks"):
             self._handle_tasks(chat_id)
         elif text.startswith("/run"):

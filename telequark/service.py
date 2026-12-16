@@ -10,6 +10,7 @@ import time
 from typing import Any, Callable
 
 from .config import Settings, StateStore
+from .discover import CATEGORIES, fetch_trending, resolve_category_from_text
 from .notify import Notifier
 from .quark_client import QuarkAuthError, QuarkClient, SaveSummary, sanitize_folder_name
 from .search import SearchResult, search_quark_links
@@ -111,13 +112,14 @@ class TeleQuarkService:
         share_url: str,
         *,
         subscribe: bool = False,
+        added_by: str = "admin",
     ) -> tuple[str, SaveSummary, str]:
         """Save share_url into SAVE_BASE_DIR/<folder>, optionally subscribing for daily sync."""
         folder = sanitize_folder_name(title_or_keyword)
         save_path = f"{self.settings.save_base_dir}/{folder}"
         sub_msg = ""
         if subscribe:
-            _, sub_msg = self.store.add_task(folder, share_url, save_path)
+            _, sub_msg = self.store.add_task(folder, share_url, save_path, added_by=added_by)
         summary = self.get_quark().save_share_recursive(
             share_url,
             save_path,
@@ -244,6 +246,7 @@ class TeleQuarkService:
                 "2️⃣ 看到编号列表后，回复【1】单次转存，回复【1+】转存并加入每日追更\n"
                 "3️⃣ 直接发送夸克分享链接 → 同样回复【1】存一次 / 【1+】加追更\n\n"
                 "【常用命令】\n"
+                "• /hot — 查看豆瓣热门综艺与影视推荐\n"
                 "• /tasks — 查看每日追更列表\n"
                 "• /del 编号 — 删除指定追更任务\n"
                 "• /run — 立即运行全部追更\n"
@@ -251,6 +254,20 @@ class TeleQuarkService:
                 "• /status — 查看运行状态\n"
                 "• /setcookie <Cookie> — 更新夸克 Cookie"
             )
+
+        if low.startswith("/hot"):
+            arg = text[4:].strip()
+            cat_key = resolve_category_from_text(arg)
+            cat_label = CATEGORIES[cat_key]["label"]
+            items = fetch_trending(cat_key, limit=10)
+            if not items:
+                return f"😕 暂时拉取不到「{cat_label}」榜单，请稍后再试。"
+            lines = [f"🔥 豆瓣【{cat_label}】Top 10："]
+            for i, it in enumerate(items, 1):
+                rate = f" ⭐{it['rate']}" if it.get("rate") else ""
+                lines.append(f"{i}. {it['title']}{rate}")
+            lines.append("\n💡 直接复制想看的片名发给我即可搜资源；也可发 /hot 电影、/hot 国产剧、/hot 动漫")
+            return "\n".join(lines)
 
         if low.startswith("/status"):
             st = self.get_status_dict()

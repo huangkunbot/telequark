@@ -49,7 +49,12 @@ def main() -> None:
         urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
         logger.info("IPv4-only DNS mode enabled (FORCE_IPV4=true).")
 
-    store = StateStore(settings.data_dir, initial_cookie=settings.quark_cookie)
+    store = StateStore(
+        settings.data_dir,
+        initial_cookie=settings.quark_cookie,
+        admin_user=settings.web_admin_user,
+        admin_password=settings.web_password,
+    )
     notifier = Notifier(
         bark_url=settings.bark_url,
         feishu_webhook_url=settings.feishu_webhook_url,
