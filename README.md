@@ -5,6 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Docker Multi-Arch](https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED.svg)](https://github.com/huangkunbot/telequark/pkgs/container/telequark)
 [![CI](https://github.com/huangkunbot/telequark/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/huangkunbot/telequark/actions/workflows/docker-publish.yml)
+[![Sponsor](https://img.shields.io/badge/Sponsor-%E7%88%B1%E5%8F%91%E7%94%B5-946ce6.svg)](https://ifdian.net/a/huangkunbot)
 
 ---
 
@@ -149,6 +150,16 @@ docker run -d \
 - [Cp0204/quark-auto-save](https://github.com/Cp0204/quark-auto-save) — 夸克网盘自动签到与追更自动化思路
 - [jiangrui1994/CloudSaver](https://github.com/jiangrui1994/CloudSaver) — 网盘资源聚合搜索与转存工作流思路
 - [fish2018/pansou](https://github.com/fish2018/pansou) — 可选对接的高性能网盘聚合搜索 API 生态
+
+---
+
+## ☕ 赞助支持
+
+TeleQuark 完全免费且基于 MIT 协议开源，无任何广告或功能限制。如果这个项目帮你省了折腾时间，欢迎点个 ⭐ Star 支持；如果你愿意请作者喝杯咖啡，也可以通过爱发电自愿赞助：
+
+- **爱发电**：[https://ifdian.net/a/huangkunbot](https://ifdian.net/a/huangkunbot)
+
+> 说明：所有赞助均为纯自愿的开源维护支持（不会自动续费），不附带任何第三方资源提供或商业承诺。
 
 ---
 
