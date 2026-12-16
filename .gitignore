@@ -1,0 +1,21 @@
+# Secrets & runtime data
+.env
+data/
+*.db
+*.sqlite*
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# OS & editor
+.DS_Store
+.idea/
+.vscode/
+
+# Local agent handoff log
+HANDOFF.md

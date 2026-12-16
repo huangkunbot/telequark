@@ -1,0 +1,10 @@
+services:
+  telequark:
+    image: ghcr.io/huangkunbot/telequark:latest
+    container_name: telequark
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - /etc/localtime:/etc/localtime:ro
