@@ -48,6 +48,7 @@ class Settings:
     bark_url: str
     tg_api_base: str
     tg_channel_base: str
+    pansou_url: str
     proxy_url: str
     force_ipv4: bool
     exclude_keywords: list[str]
@@ -95,6 +96,7 @@ class Settings:
             bark_url=os.environ.get("BARK_URL", "").strip().rstrip("/"),
             tg_api_base=os.environ.get("TG_API_BASE", "https://api.telegram.org").strip().rstrip("/"),
             tg_channel_base=os.environ.get("TG_CHANNEL_BASE", "https://telegram.me/s").strip().rstrip("/"),
+            pansou_url=os.environ.get("PANSOU_URL", "").strip().rstrip("/"),
             proxy_url=proxy,
             force_ipv4=_parse_bool(os.environ.get("FORCE_IPV4"), True),
             exclude_keywords=_parse_csv(os.environ.get("EXCLUDE_KEYWORDS"), DEFAULT_EXCLUDE_KEYWORDS),

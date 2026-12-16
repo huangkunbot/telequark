@@ -1,4 +1,4 @@
-"""Concurrent Telegram public channel search with relevance ranking and live Quark verification."""
+"""Concurrent Telegram channel + optional PanSou search with smart season matching and live Quark check."""
 
 from __future__ import annotations
 
@@ -20,6 +20,22 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
+
+_NUM_TO_CN = {
+    "1": "一",
+    "2": "二",
+    "3": "三",
+    "4": "四",
+    "5": "五",
+    "6": "六",
+    "7": "七",
+    "8": "八",
+    "9": "九",
+    "10": "十",
+    "11": "十一",
+    "12": "十二",
+}
+_CN_TO_NUM = {v: k for k, v in _NUM_TO_CN.items()}
 
 
 @dataclass
@@ -52,34 +68,87 @@ def clean_post_title(text: str, fallback: str) -> str:
     return fallback
 
 
+def parse_query(keyword: str) -> tuple[str, str | None]:
+    """Split a query into (base_title, optional_season_number).
+
+    Examples:
+        '现在就出发 4'     -> ('现在就出发', '4')
+        '现在就出发第四季'  -> ('现在就出发', '4')
+        '现在就出发 S04'   -> ('现在就出发', '4')
+        '大侦探'           -> ('大侦探', None)
+    """
+    kw = keyword.strip()
+    if not kw:
+        return "", None
+
+    # Match trailing season patterns: 第4季 / 第四季 / S04 / S4 / 4
+    m = re.search(
+        r"(?:\s+|(?<=[\u4e00-\u9fff]))(?:第\s*(1[0-2]|[1-9]|十[一二]?|[一二三四五六七八九])\s*[季部]|[sS]0?([1-9]|1[0-2])|(1[0-2]|[1-9]))\s*$",
+        kw,
+    )
+    if not m:
+        return kw, None
+
+    raw_season = m.group(1) or m.group(2) or m.group(3)
+    base = kw[: m.start()].strip(" -_·:：")
+    if len(base) < 2:
+        return kw, None
+    season_num = _CN_TO_NUM.get(raw_season, raw_season)
+    return base, season_num
+
+
+def season_matches_text(season_num: str, text: str) -> bool:
+    """Return True if text mentions the requested season in Arabic, Chinese, or S0X format."""
+    cn = _NUM_TO_CN.get(season_num, "")
+    patterns = [
+        rf"第\s*{re.escape(season_num)}\s*[季部]",
+        rf"\b[sS]0?{re.escape(season_num)}\b",
+        rf"(?<![0-9A-Za-z]){re.escape(season_num)}(?![0-9KkPp])",
+    ]
+    if cn:
+        patterns.append(rf"第\s*{re.escape(cn)}\s*[季部]")
+    return any(re.search(pat, text) for pat in patterns)
+
+
 def compute_relevance(keyword: str, title: str, plain_text: str) -> int:
-    """Score how closely a Telegram post matches the user's query."""
+    """Score how closely a post matches the user's query (0 = unrelated noise)."""
     kw = keyword.strip().lower()
     if not kw:
         return 1
+
+    base, season_num = parse_query(keyword)
+    base_low = base.lower()
     t_low = title.lower()
     p_low = plain_text.lower()
 
+    # Base title MUST match strongly to prevent Telegram fuzzy noise
+    base_score = 0
     if kw in t_low:
-        return 3
-    if kw in p_low:
-        return 2
+        base_score = 4
+    elif base_low in t_low:
+        base_score = 3
+    elif kw in p_low or base_low in p_low:
+        base_score = 2
+    else:
+        tokens = [tok for tok in re.split(r"[\s\-_·:：]+", base_low) if tok]
+        if len(tokens) > 1 and all(tok in p_low for tok in tokens):
+            base_score = 2
+        else:
+            compact_base = re.sub(r"[\s\-_·:：]+", "", base_low)
+            compact_title = re.sub(r"[\s\-_·:：]+", "", t_low)
+            if len(compact_base) >= 2 and compact_base in compact_title:
+                base_score = 3
 
-    tokens = [tok for tok in re.split(r"[\s\-_·:：]+", kw) if tok]
-    if len(tokens) > 1 and all(tok in p_low for tok in tokens):
-        return 2
+    if base_score == 0:
+        return 0
 
-    # Normalized compact match (ignores spaces/punctuation)
-    compact_kw = re.sub(r"[\s\-_·:：第季部]+", "", kw)
-    compact_title = re.sub(r"[\s\-_·:：第季部]+", "", t_low)
-    if len(compact_kw) >= 2 and compact_kw in compact_title:
-        return 2
+    if season_num:
+        if season_matches_text(season_num, title):
+            base_score += 2
+        elif season_matches_text(season_num, plain_text):
+            base_score += 1
 
-    if len(compact_kw) >= 2:
-        matched_chars = sum(1 for ch in set(compact_kw) if ch in compact_title)
-        if matched_chars / len(set(compact_kw)) >= 0.75:
-            return 1
-    return 0
+    return base_score
 
 
 def parse_channel_html(
@@ -131,6 +200,7 @@ def search_single_channel(
     channel: dict[str, Any],
     keyword: str,
     *,
+    query_override: str | None = None,
     channel_base: str = "https://telegram.me/s",
     proxies: dict[str, str] | None = None,
     timeout: int = 10,
@@ -139,7 +209,8 @@ def search_single_channel(
     ch_name = str(channel.get("name", ch_id))
     if not ch_id:
         return []
-    url = f"{channel_base.rstrip('/')}/{ch_id}?q={urllib.parse.quote(keyword)}"
+    q = query_override or keyword
+    url = f"{channel_base.rstrip('/')}/{ch_id}?q={urllib.parse.quote(q)}"
     try:
         resp = requests.get(
             url, headers={"User-Agent": USER_AGENT}, proxies=proxies, timeout=timeout
@@ -152,28 +223,100 @@ def search_single_channel(
         return []
 
 
+def search_pansou(
+    pansou_url: str,
+    keyword: str,
+    *,
+    timeout: int = 12,
+) -> list[SearchResult]:
+    """Query an optional PanSou API server (fish2018/pansou) for Quark links."""
+    if not pansou_url:
+        return []
+    results: list[SearchResult] = []
+    base, _ = parse_query(keyword)
+    q = base or keyword
+    try:
+        resp = requests.get(
+            f"{pansou_url.rstrip('/')}/api/search",
+            params={"kw": q, "cloud_types": "quark", "res": "merge"},
+            headers={"User-Agent": USER_AGENT},
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return []
+        payload = resp.json()
+        data = payload.get("data", payload) if isinstance(payload, dict) else {}
+
+        items: list[dict[str, Any]] = []
+        if isinstance(data, dict):
+            merged = data.get("merged_by_type", {})
+            if isinstance(merged, dict) and isinstance(merged.get("quark"), list):
+                items.extend(merged["quark"])
+            elif isinstance(data.get("results"), list):
+                items.extend(data["results"])
+
+        for entry in items:
+            raw_url = str(entry.get("url") or entry.get("link") or "")
+            m_url = re.search(r"https?://pan\.quark\.cn/s/([A-Za-z0-9]+)", raw_url)
+            if not m_url:
+                continue
+            pwd_id = m_url.group(1)
+            share_url = f"https://pan.quark.cn/s/{pwd_id}"
+            pwd = str(entry.get("password") or entry.get("pwd") or "").strip()
+            if pwd:
+                share_url += f"?pwd={pwd}"
+            title = str(entry.get("note") or entry.get("title") or keyword).strip()[:65]
+            raw_dt = str(entry.get("datetime") or entry.get("time") or "")
+            m_date = re.search(r"([0-9]{4}-[0-9]{2}-[0-9]{2})", raw_dt)
+            post_date = m_date.group(1) if m_date else "0000-00-00"
+            rel = compute_relevance(keyword, title, title)
+            if rel <= 0:
+                continue
+            results.append(
+                SearchResult(
+                    pwd_id=pwd_id,
+                    share_url=share_url,
+                    title=title,
+                    date=post_date,
+                    channel=str(entry.get("source") or "PanSou"),
+                    relevance=rel,
+                )
+            )
+    except Exception as exc:
+        logger.warning("PanSou search failed: %s", exc)
+    return results
+
+
 def search_quark_links(
     keyword: str,
     channels: list[dict[str, Any]],
     *,
     quark_client: QuarkClient | None = None,
     channel_base: str = "https://telegram.me/s",
+    pansou_url: str = "",
     proxies: dict[str, str] | None = None,
     max_results: int = 6,
 ) -> list[SearchResult]:
-    """Search channels concurrently, rank by relevance & recency, and verify links live."""
+    """Search channels (+ optional PanSou) concurrently, rank by relevance & recency, and verify live."""
+    base, season_num = parse_query(keyword)
+    # Query Telegram channels with base title when season suffix exists so '4' matches '第四季' too
+    tg_query = base if (season_num and base) else keyword
+
     raw: list[SearchResult] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         futs = [
             ex.submit(
                 search_single_channel,
                 ch,
                 keyword,
+                query_override=tg_query,
                 channel_base=channel_base,
                 proxies=proxies,
             )
             for ch in channels
         ]
+        if pansou_url:
+            futs.append(ex.submit(search_pansou, pansou_url, keyword))
         for fut in concurrent.futures.as_completed(futs):
             raw.extend(fut.result())
 
@@ -186,7 +329,7 @@ def search_quark_links(
 
     candidates = sorted(
         dedup.values(), key=lambda x: (x.relevance, x.date), reverse=True
-    )[:12]
+    )[:14]
     if not candidates:
         return []
 

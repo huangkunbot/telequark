@@ -165,6 +165,7 @@ class TeleQuarkBot:
                 channels,
                 quark_client=quark if quark.cookie else None,
                 channel_base=self.settings.tg_channel_base,
+                pansou_url=self.settings.pansou_url,
                 proxies=self.proxies,
                 max_results=self.settings.max_search_results,
             )
@@ -487,6 +488,7 @@ class TeleQuarkBot:
                 f"• 启用频道数：{len(channels)}\n"
                 f"• 定时规则：<code>{html.escape(self.settings.cron_schedule)}</code>\n"
                 f"• 下次自动运行：{html.escape(self.next_run_getter())}\n"
+                f"• PanSou 聚合源：{'已接入' if self.settings.pansou_url else '未配置（使用内置 TG 频道）'}\n"
                 f"• Bark 推送：{'已配置' if self.settings.bark_url else '未配置'}",
             )
         elif "pan.quark.cn/s/" in text:

@@ -32,7 +32,7 @@ NAS 挂载夸克网盘（极空间极影视 / 绿联影视中心 / 飞牛影视 
 
 - **真正一体化单容器**：内置频道搜索、夸克网盘转存、定时追更调度、每日签到与消息推送，**零外部容器依赖**，同时提供 `linux/amd64` 与 `linux/arm64` 双架构镜像（极空间 Z2S 等 ARM 机型开箱即用）。
 - **免公网 IP 远程追剧**：基于 Telegram Long Polling 长轮询，出门在外在手机上发片名就能给家里的 NAS 加片。
-- **搜索结果实时验活 + 智能去噪**：自动剔除夸克失效链接与无关分词结果，并展示资源内文件数量与名称预览。
+- **搜索结果实时验活 + 智能去噪**：自动兼容「数字 / 第X季」搜索（如搜 `现在就出发 4` 自动命中 `现在就出发 第四季`），剔除失效死链与无关分词噪点，并展示文件数量与名称预览；支持可选接入 **PanSou API** 进一步扩充全网源。
 - **国产综艺特化过滤**：默认过滤 `.jpg/.txt` 推广广告与 `纯享/花絮/预告/先导` 等杂项文件（可通过环境变量自由增删）。
 - **零网页维护**：支持在 Telegram 内通过 `/setcookie` 远程更新夸克 Cookie（发完自动撤回原消息保护隐私），支持 `/tasks`、`/channels`、`/run`、`/sign` 一站式管理。
 - **双通道通知 & 代理友好**：支持 **Bark（iPhone）** + **Telegram** 通知，支持 `PROXY_URL` 代理、自定义 `TG_API_BASE` 反代，以及默认开启 `FORCE_IPV4=true` 规避 Docker Bridge IPv6 不可达问题。
@@ -136,6 +136,7 @@ docker run -d \
 | `PROXY_URL` | 空 | HTTP/SOCKS5 代理地址（无法直连 Telegram 时填写） |
 | `TG_API_BASE` | `https://api.telegram.org` | Telegram Bot API 地址（支持填反代） |
 | `TG_CHANNEL_BASE` | `https://telegram.me/s` | Telegram 公开频道搜索基址 |
+| `PANSOU_URL` | 空 | 可选接入 PanSou 聚合搜索 API（如 `http://192.168.1.2:8888`） |
 | `FORCE_IPV4` | `true` | 强制 IPv4 解析，避免 Docker Bridge 下 IPv6 报错 |
 | `EXCLUDE_KEYWORDS` | `纯享,花絮,预告,先导,推广,加群,公众号,二维码` | 转存时自动跳过的关键词 |
 | `EXCLUDE_EXTENSIONS` | `.jpg,.jpeg,.png,.gif,.webp,.txt,.url,.html,.htm` | 转存时自动跳过的垃圾文件后缀 |
@@ -150,6 +151,7 @@ docker run -d \
 
 - [Cp0204/quark-auto-save](https://github.com/Cp0204/quark-auto-save) — 夸克网盘自动签到与追更自动化思路
 - [jiangrui1994/CloudSaver](https://github.com/jiangrui1994/CloudSaver) — Telegram 公开频道资源聚合搜索思路
+- [fish2018/pansou](https://github.com/fish2018/pansou) — 可选对接的高性能网盘聚合搜索 API 生态
 
 ---
 
