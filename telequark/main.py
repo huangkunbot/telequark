@@ -79,16 +79,26 @@ def main() -> None:
         next_run_getter=get_next_run,
     )
 
-    scheduler = BackgroundScheduler(timezone=settings.tz)
+    scheduler = BackgroundScheduler(
+        timezone=settings.tz,
+        job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 300},
+    )
     trigger = CronTrigger.from_crontab(settings.cron_schedule, timezone=settings.tz)
     job_ref["job"] = scheduler.add_job(
         lambda: service.run_scheduled_sync(manual=False),
         trigger=trigger,
         id="auto_follow",
         replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=300,
     )
     scheduler.start()
-    logger.info("Scheduler started with cron '%s' (%s).", settings.cron_schedule, settings.tz)
+    logger.info(
+        "Scheduler started with cron '%s' (%s, misfire_grace_time=300s).",
+        settings.cron_schedule,
+        settings.tz,
+    )
 
     started: list[str] = []
 
