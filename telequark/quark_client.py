@@ -45,6 +45,7 @@ class SaveSummary:
     skipped_existing: int = 0
     skipped_filtered: int = 0
     errors: list[str] = field(default_factory=list)
+    share_expired: bool = False
 
 
 def sanitize_folder_name(name: str) -> str:
@@ -339,6 +340,7 @@ class QuarkClient:
 
         share = self.inspect_share(share_url)
         if not share:
+            summary.share_expired = True
             summary.errors.append("分享链接已失效或需要提取码")
             return summary
 

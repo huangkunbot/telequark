@@ -88,6 +88,56 @@ class TestStateStore(unittest.TestCase):
             self.assertTrue(ok_adm)
             self.assertEqual(name_adm, "剧A")
 
+    def test_pending_replacement_and_rbac(self) -> None:
+        with TemporaryDirectory() as td:
+            store = StateStore(Path(td), admin_user="admin", admin_password="admin_pw")
+            store.add_task("剧A", "https://pan.quark.cn/s/oldA", "/夸克转存/剧A", added_by="admin")
+            store.add_task("剧B", "https://pan.quark.cn/s/oldB", "/夸克转存/剧B", added_by="mama")
+
+            tasks = store.list_tasks()
+            self.assertTrue(tasks[0].get("id"))
+            self.assertTrue(tasks[1].get("id"))
+
+            pid_a = store.set_task_pending_replacement(
+                tasks[0]["id"],
+                "https://pan.quark.cn/s/oldA",
+                [{"title": "剧A 新源", "share_url": "https://pan.quark.cn/s/newA"}],
+            )
+            pid_b = store.set_task_pending_replacement(
+                tasks[1]["id"],
+                "https://pan.quark.cn/s/oldB",
+                [{"title": "剧B 新源", "share_url": "https://pan.quark.cn/s/newB"}],
+            )
+            self.assertIsNotNone(pid_a)
+            self.assertIsNotNone(pid_b)
+
+            # Member cannot replace or dismiss admin's task
+            ok_deny, msg_deny, _ = store.replace_task_share_url(
+                pid_a, 0, requester="mama", is_admin=False
+            )
+            self.assertFalse(ok_deny)
+            self.assertIn("仅可操作自己", msg_deny)
+            ok_dismiss_deny, _ = store.clear_task_pending_replacement(
+                tasks[0]["id"], requester="mama", is_admin=False
+            )
+            self.assertFalse(ok_dismiss_deny)
+
+            # Member can replace own task; pending_replacement clears after replace
+            ok_rep, _, updated = store.replace_task_share_url(
+                pid_b, 0, requester="mama", is_admin=False
+            )
+            self.assertTrue(ok_rep)
+            self.assertEqual(updated["share_url"], "https://pan.quark.cn/s/newB")
+            self.assertNotIn("pending_replacement", updated)
+
+            # Admin can dismiss admin task replacement
+            ok_dismiss, dismissed_name = store.clear_task_pending_replacement(
+                tasks[0]["id"], requester="admin", is_admin=True
+            )
+            self.assertTrue(ok_dismiss)
+            self.assertEqual(dismissed_name, "剧A")
+            self.assertNotIn("pending_replacement", store.list_tasks()[0])
+
     def test_cookie_search_urls_and_tasks_crud(self) -> None:
         with TemporaryDirectory() as td:
             store = StateStore(Path(td), initial_cookie="init_ck=1")

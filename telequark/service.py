@@ -12,7 +12,13 @@ from typing import Any, Callable
 from .config import Settings, StateStore
 from .discover import CATEGORIES, fetch_trending, resolve_category_from_text
 from .notify import Notifier
-from .quark_client import QuarkAuthError, QuarkClient, SaveSummary, sanitize_folder_name
+from .quark_client import (
+    QuarkAuthError,
+    QuarkClient,
+    SaveSummary,
+    extract_share_url,
+    sanitize_folder_name,
+)
 from .search import SearchResult, search_quark_links
 
 logger = logging.getLogger("telequark.service")
@@ -53,6 +59,7 @@ class TeleQuarkService:
         self.next_run_getter = next_run_getter or (lambda: "未调度")
         self._user_cache: dict[str, dict[str, Any]] = {}
         self._cache_lock = threading.Lock()
+        self.last_expired_events: list[dict[str, Any]] = []
 
     def get_quark(self) -> QuarkClient:
         return QuarkClient(self.store.get_cookie(self.settings.quark_cookie))
@@ -128,8 +135,104 @@ class TeleQuarkService:
         )
         return save_path, summary, sub_msg
 
+    def find_replacement_candidates(
+        self, task_name: str, old_share_url: str, *, limit: int = 3
+    ) -> list[dict[str, Any]]:
+        """Search configured sources for alive alternative links matching an expired task."""
+        if not self.has_search_sources():
+            return []
+        try:
+            results = self.search(task_name)
+        except Exception as exc:
+            logger.warning("Replacement search failed for %s: %s", task_name, exc)
+            return []
+        old_pwd_id, _, _ = extract_share_url(old_share_url)
+        filtered = [
+            r
+            for r in results
+            if r.share_url != old_share_url and not (old_pwd_id and r.pwd_id == old_pwd_id)
+        ]
+        return [r.to_dict() for r in filtered[:limit]]
+
+    def build_replacement_tg_message(
+        self, event: dict[str, Any]
+    ) -> tuple[str, dict[str, Any]]:
+        """Build Telegram HTML message and inline keyboard asking whether to replace an expired link."""
+        task_name = str(event.get("task_name", ""))
+        proposal_id = str(event.get("proposal_id", ""))
+        candidates = list(event.get("candidates") or [])
+        lines = [
+            f"⚠️ <b>《{html.escape(task_name)}》原追更链接已失效</b>",
+            f"已为你自动找到 {len(candidates)} 个可用新源：\n",
+        ]
+        buttons: list[list[dict[str, str]]] = []
+        for idx, cand in enumerate(candidates, 1):
+            extra = f" · 📦{cand['item_count']}项" if cand.get("item_count") else ""
+            if cand.get("preview"):
+                extra += f"（{html.escape(str(cand['preview']))}）"
+            lines.append(
+                f"<b>{idx}.</b> {html.escape(str(cand.get('title', '')))}\n"
+                f"    📅 {html.escape(str(cand.get('date', '')))} · {html.escape(str(cand.get('channel', '')))}{extra}\n"
+                f"    🔗 {html.escape(str(cand.get('share_url', '')))}"
+            )
+            buttons.append(
+                [
+                    {
+                        "text": f"✅ 替换为 {idx}（并立即同步）",
+                        "callback_data": f"rep:{proposal_id}:{idx-1}",
+                    }
+                ]
+            )
+        lines.append("\n是否将追更链接替换为以上可用资源？")
+        buttons.append([{"text": "❌ 暂不替换", "callback_data": f"repno:{proposal_id}"}])
+        return "\n".join(lines), {"inline_keyboard": buttons}
+
+    def apply_task_replacement(
+        self,
+        key: str,
+        candidate_index: int = 0,
+        *,
+        requester: str | None = None,
+        is_admin: bool = True,
+        sync_now: bool = True,
+    ) -> tuple[bool, str, SaveSummary | None]:
+        """Replace a task's share URL with a chosen candidate and optionally sync immediately."""
+        ok, msg, task = self.store.replace_task_share_url(
+            key, candidate_index, requester=requester, is_admin=is_admin
+        )
+        if not ok or not task:
+            return False, msg, None
+        if not sync_now:
+            return True, msg, None
+        try:
+            summary = self.get_quark().save_share_recursive(
+                str(task["share_url"]),
+                str(task["save_path"]),
+                exclude_keywords=self.settings.exclude_keywords,
+                exclude_extensions=self.settings.exclude_extensions,
+            )
+            return True, msg, summary
+        except QuarkAuthError as exc:
+            return True, f"{msg}，但立即同步失败：{exc}", None
+        except Exception as exc:
+            logger.exception("Immediate sync after replacement failed for %s", task.get("name"))
+            return True, f"{msg}，但立即同步异常：{exc}", None
+
+    def dismiss_task_replacement(
+        self,
+        key: str,
+        *,
+        requester: str | None = None,
+        is_admin: bool = True,
+    ) -> tuple[bool, str]:
+        """Clear a pending replacement proposal on a task."""
+        return self.store.clear_task_pending_replacement(
+            key, requester=requester, is_admin=is_admin
+        )
+
     def run_scheduled_sync(self, *, manual: bool = False) -> str:
         """Execute daily Quark sign-in and all subscribed auto-follow tasks (returns plain report)."""
+        self.last_expired_events = []
         cookie = self.store.get_cookie(self.settings.quark_cookie)
         if not cookie:
             msg = "⚠️ 未配置夸克 Cookie，请在 Web 面板或通过 /setcookie 设置。"
@@ -165,9 +268,12 @@ class TeleQuarkService:
 
         updated_blocks: list[str] = []
         error_blocks: list[str] = []
+        expired_events: list[dict[str, Any]] = []
+        has_other_errors = False
         total_saved = 0
 
-        for t in tasks:
+        for idx, t in enumerate(tasks, 1):
+            task_id = str(t.get("id", ""))
             name = str(t.get("name", "未命名"))
             share_url = str(t.get("share_url", ""))
             save_path = str(t.get("save_path", f"{self.settings.save_base_dir}/{name}"))
@@ -184,14 +290,52 @@ class TeleQuarkService:
                     if len(summary.saved_files) > 3:
                         preview += f" 等共 {len(summary.saved_files)} 个"
                     updated_blocks.append(f"• 《{name}》新增 {len(summary.saved_files)} 个：{preview}")
-                if summary.errors:
+                if summary.share_expired:
+                    candidates = self.find_replacement_candidates(name, share_url, limit=3)
+                    if candidates:
+                        proposal_id = (
+                            self.store.set_task_pending_replacement(task_id, share_url, candidates)
+                            or ""
+                        )
+                        expired_events.append(
+                            {
+                                "task_index": idx,
+                                "task_id": task_id,
+                                "task_name": name,
+                                "save_path": save_path,
+                                "old_share_url": share_url,
+                                "proposal_id": proposal_id,
+                                "candidates": candidates,
+                            }
+                        )
+                        cand_lines = [
+                            f"  {c_idx}) {c.get('title', '')} ({c.get('share_url', '')})"
+                            for c_idx, c in enumerate(candidates, 1)
+                        ]
+                        error_blocks.append(
+                            f"• 《{name}》原分享链接已失效，已找到 {len(candidates)} 个可用新源：\n"
+                            + "\n".join(cand_lines)
+                            + f"\n  👉 是否需要替换？请在 Telegram 点按钮、Web 面板一键替换，或回复 /replace {idx} 1"
+                        )
+                    else:
+                        has_other_errors = True
+                        error_blocks.append(
+                            f"• 《{name}》分享链接已失效或需要提取码（未搜到可用替代源，请手动发送新链接）"
+                        )
+                elif summary.errors:
+                    has_other_errors = True
                     error_blocks.append(f"• 《{name}》出错：{'; '.join(summary.errors)}")
+                elif t.get("pending_replacement") and task_id:
+                    self.store.clear_task_pending_replacement(task_id)
             except QuarkAuthError as exc:
                 self.notifier.send_all("TeleQuark Cookie 失效提醒", str(exc))
                 return f"⚠️ {exc}"
             except Exception as exc:
                 logger.exception("Task %s failed", name)
+                has_other_errors = True
                 error_blocks.append(f"• 《{name}》异常：{exc}")
+
+        self.last_expired_events = expired_events
 
         lines: list[str] = []
         if sign_note:
@@ -202,15 +346,32 @@ class TeleQuarkService:
         else:
             lines.append(f"ℹ️ 已检查 {len(tasks)} 个追更任务，暂无新更新。")
         if error_blocks:
-            lines.append("⚠️ 异常任务：")
+            lines.append("⚠️ 异常与失效替换提醒：")
             lines.extend(error_blocks)
 
         report = "\n".join(lines)
         if not manual and (updated_blocks or error_blocks or self.settings.notify_on_no_update):
-            title = f"TeleQuark 更新了 {total_saved} 个文件" if updated_blocks else "TeleQuark 追更提醒"
-            self.notifier.send_all(
-                title, report, tg_html=f"<b>{html.escape(title)}</b>\n<pre>{html.escape(report)}</pre>"
-            )
+            if expired_events and not updated_blocks:
+                title = "TeleQuark 链接失效（已找到新源）"
+            elif updated_blocks:
+                title = f"TeleQuark 更新了 {total_saved} 个文件"
+            else:
+                title = "TeleQuark 追更提醒"
+            self.notifier.send_bark(title, report)
+            self.notifier.send_feishu_webhook(title, report)
+            self.notifier.send_dingtalk_webhook(title, report)
+            if expired_events:
+                if updated_blocks or has_other_errors:
+                    self.notifier.send_telegram(
+                        f"<b>{html.escape(title)}</b>\n<pre>{html.escape(report)}</pre>"
+                    )
+                for ev in expired_events:
+                    tg_html, kb = self.build_replacement_tg_message(ev)
+                    self.notifier.send_telegram(tg_html, reply_markup=kb)
+            else:
+                self.notifier.send_telegram(
+                    f"<b>{html.escape(title)}</b>\n<pre>{html.escape(report)}</pre>"
+                )
         return report
 
     def get_status_dict(self) -> dict[str, Any]:
@@ -248,6 +409,7 @@ class TeleQuarkService:
                 "【常用命令】\n"
                 "• /hot — 查看豆瓣热门综艺与影视推荐\n"
                 "• /tasks — 查看每日追更列表\n"
+                "• /replace 任务编号 候选编号 — 替换已失效的追更链接\n"
                 "• /del 编号 — 删除指定追更任务\n"
                 "• /run — 立即运行全部追更\n"
                 "• /sign — 查看夸克容量并每日签到\n"
@@ -289,8 +451,16 @@ class TeleQuarkService:
             lines = [f"📋 当前每日追更（共 {len(tasks)} 个，定时 {self.settings.cron_schedule}）："]
             for i, t in enumerate(tasks, 1):
                 lines.append(f"{i}. {t.get('name')} -> {t.get('save_path')}")
+                cands = (t.get("pending_replacement") or {}).get("candidates") or []
+                if cands:
+                    lines.append(
+                        f"   ⚠️ 原链接已失效，已找到 {len(cands)} 个可用新源（回复 /replace {i} 1 替换）"
+                    )
             lines.append("\n回复 /del 编号 可删除任务（例如 /del 1）")
             return "\n".join(lines)
+
+        if low == "/replace" or low.startswith("/replace "):
+            return self._handle_replace_command(text)
 
         if low.startswith("/del "):
             arg = text.split(None, 1)[1].strip()
@@ -418,3 +588,61 @@ class TeleQuarkService:
         lines.append(f"\n📂 保存目录：{self.settings.save_base_dir}/{folder}")
         lines.append("👉 回复数字【1】单次转存，回复【1+】转存并加入每日追更")
         return "\n".join(lines)
+
+    def _handle_replace_command(self, text: str) -> str:
+        tasks = self.store.list_tasks()
+        pending_list = [
+            (i, t)
+            for i, t in enumerate(tasks, 1)
+            if (t.get("pending_replacement") or {}).get("candidates")
+        ]
+        parts = text.split()[1:]
+        if not parts:
+            if not pending_list:
+                return "✅ 当前没有待替换的失效追更链接。"
+            lines = ["🔄 待处理的失效追更任务："]
+            for idx, t in pending_list:
+                cands = (t.get("pending_replacement") or {}).get("candidates") or []
+                lines.append(f"{idx}. 《{t.get('name', '')}》（原链接已失效）")
+                for ci, c in enumerate(cands, 1):
+                    lines.append(f"   {ci}) {c.get('title', '')} ({c.get('share_url', '')})")
+            lines.append(
+                "\n👉 回复 /replace 任务编号 候选编号（如 /replace 1 1）替换并同步；回复 /replace 任务编号 0 忽略。"
+            )
+            return "\n".join(lines)
+
+        if len(parts) == 1:
+            if not pending_list:
+                return "✅ 当前没有待替换的失效追更链接。"
+            if len(pending_list) > 1:
+                return "当前有多个待替换任务，请指定任务编号：/replace 任务编号 候选编号（如 /replace 1 1）"
+            _, target_task = pending_list[0]
+            cand_arg = parts[0]
+        else:
+            if not parts[0].isdigit():
+                return "用法：/replace 任务编号 候选编号（例如 /replace 1 1，或 /replace 1 0 忽略）"
+            t_idx = int(parts[0])
+            if not (1 <= t_idx <= len(tasks)):
+                return "❌ 未找到对应编号的任务。"
+            target_task = tasks[t_idx - 1]
+            cand_arg = parts[1]
+
+        cands = (target_task.get("pending_replacement") or {}).get("candidates") or []
+        if not cands:
+            return f"ℹ️ 《{target_task.get('name', '')}》当前没有待替换的新链接建议。"
+
+        if cand_arg.lower() in {"0", "忽略", "cancel", "no"}:
+            ok, msg = self.dismiss_task_replacement(str(target_task.get("id", "")))
+            return f"👌 已忽略《{msg}》的替换建议（保留原任务）。" if ok else f"❌ {msg}"
+
+        if not cand_arg.isdigit() or int(cand_arg) < 1:
+            return "用法：/replace 任务编号 候选编号（例如 /replace 1 1，或 /replace 1 0 忽略）"
+
+        ok, msg, summary = self.apply_task_replacement(
+            str(target_task.get("id", "")), int(cand_arg) - 1, sync_now=True
+        )
+        if not ok:
+            return f"❌ {msg}"
+        if summary is None:
+            return f"⚠️ {msg}"
+        return f"✅ {msg}\n📂 目录：{summary.save_path}\n\n{format_save_summary(summary)}"

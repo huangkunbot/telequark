@@ -98,6 +98,10 @@ APP_HTML = """<!doctype html>
   .hidden { display:none !important; }
   .badge { display:inline-block; padding:2px 8px; border-radius:6px; font-size:11px; background:#0f172a; color:var(--accent); margin-right:6px; }
   .badge-muted { background:#0f172a; color:var(--muted); }
+  .warn-box { margin-top:10px; padding:10px 12px; border-radius:10px; background:rgba(251,191,36,.1);
+              border:1px solid rgba(251,191,36,.35); font-size:12px; }
+  .warn-box a { color:var(--accent); text-decoration:none; word-break:break-all; }
+  .cand-row { margin-top:8px; padding-top:8px; border-top:1px dashed rgba(251,191,36,.25); }
   /* Discover Trending Grid */
   .cat-bar { display:flex; gap:8px; overflow-x:auto; padding:10px 0 4px; -webkit-overflow-scrolling:touch; }
   .cat-pill { padding:6px 13px; border-radius:999px; background:#0f172a; border:1px solid var(--border); color:var(--muted);
@@ -421,15 +425,66 @@ async function loadTasks() {
   list.innerHTML = tasks.map((t, i) => {
     const owner = t.added_by || 'admin';
     const canDel = isAdmin || (owner.toLowerCase() === (currentUser.username || '').toLowerCase());
+    const taskId = t.id || '';
+    const pending = t.pending_replacement || {};
+    const cands = pending.candidates || [];
+    let warnHtml = '';
+    if (cands.length) {
+      warnHtml = `
+        <div class="warn-box">
+          <div style="color:var(--amber);font-weight:700;">⚠️ 原分享链接已失效，已找到 ${cands.length} 个可用新源，是否替换？</div>
+          ${cands.map((c, ci) => `
+            <div class="cand-row">
+              <div><strong>${ci+1}. ${esc(c.title)}</strong></div>
+              <div class="meta" style="margin:3px 0 6px;">📅 ${esc(c.date)} · ${esc(c.channel)}${c.item_count ? ' · 📦 '+c.item_count+'项' : ''} · <a href="${esc(c.share_url)}" target="_blank" rel="noopener">${esc(c.share_url)}</a></div>
+              ${canDel && taskId ? `<button class="btn-amber" style="padding:6px 10px;font-size:12px;" onclick="replaceTask('${esc(taskId)}', ${ci}, this)">✅ 替换为新源 ${ci+1} 并同步</button>` : ''}
+            </div>`).join('')}
+          ${canDel && taskId ? `<div class="actions" style="margin-top:8px;"><button class="btn-ghost" style="padding:6px 10px;font-size:12px;" onclick="dismissReplacement('${esc(taskId)}', this)">暂不替换</button></div>` : ''}
+        </div>`;
+    }
     return `
-      <div class="item" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-        <div>
-          <div class="item-title">${i+1}. ${esc(t.name)} <span class="badge badge-muted">添加: ${esc(owner)}</span></div>
-          <div class="meta" style="margin:4px 0 0;">📂 ${esc(t.save_path)} · ${esc(t.created_at || '')}</div>
+      <div class="item">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+          <div>
+            <div class="item-title">${i+1}. ${esc(t.name)} <span class="badge badge-muted">添加: ${esc(owner)}</span></div>
+            <div class="meta" style="margin:4px 0 0;">📂 ${esc(t.save_path)} · ${esc(t.created_at || '')}</div>
+          </div>
+          ${canDel ? `<button class="btn-danger" onclick="delTask(${i})">删除</button>` : ''}
         </div>
-        ${canDel ? `<button class="btn-danger" onclick="delTask(${i})">删除</button>` : ''}
+        ${warnHtml}
       </div>`;
   }).join('');
+}
+
+async function replaceTask(taskId, candIdx, btn) {
+  if (btn) btn.disabled = true;
+  toast('正在替换链接并同步...');
+  try {
+    const res = await api('/api/tasks/' + encodeURIComponent(taskId) + '/replace', {
+      method: 'POST',
+      body: JSON.stringify({candidate_index: candIdx, sync_now: true})
+    });
+    toast(res.message || (res.ok ? '替换完成' : '替换失败'));
+    if (res.summary) {
+      document.getElementById('runReport').innerHTML = `<pre>${esc(res.message + '\\n' + res.summary)}</pre>`;
+    }
+    loadTasks();
+  } catch (e) {
+    toast('❌ ' + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function dismissReplacement(taskId, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api('/api/tasks/' + encodeURIComponent(taskId) + '/dismiss-replacement', {method: 'POST'});
+    toast(res.message || '已忽略');
+    loadTasks();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function delTask(idx) {
@@ -445,6 +500,7 @@ async function runAllTasks() {
     const res = await api('/api/run', {method:'POST'});
     document.getElementById('runReport').innerHTML = `<pre>${esc(res.report || res.message)}</pre>`;
     toast(res.ok ? '追更执行完毕' : (res.message || '执行失败'));
+    loadTasks();
   } finally {
     btn.disabled = false; btn.textContent = '▶ 立即执行全部';
   }
@@ -798,6 +854,55 @@ def create_web_app(service: TeleQuarkService) -> Flask:
             status = 403 if "仅可删除" in msg else 404
             return jsonify({"ok": False, "message": msg}), status
         return jsonify({"ok": True, "message": f"已删除 {msg}"})
+
+    @app.route("/api/tasks/<task_id>/replace", methods=["POST"])
+    @require_auth
+    def api_replace_task(task_id: str) -> Any:
+        user = get_current_user()
+        assert user is not None
+        body = request.get_json(silent=True) or {}
+        try:
+            cand_idx = int(body.get("candidate_index", 0))
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "message": "无效的候选编号"}), 400
+        sync_now = bool(body.get("sync_now", True))
+        ok, msg, summary = service.apply_task_replacement(
+            task_id,
+            cand_idx,
+            requester=user["username"],
+            is_admin=(user["role"] == "admin"),
+            sync_now=sync_now,
+        )
+        if not ok:
+            if "仅可操作" in msg:
+                status = 403
+            elif "未找到" in msg:
+                status = 404
+            else:
+                status = 400
+            return jsonify({"ok": False, "message": msg}), status
+        return jsonify(
+            {
+                "ok": True,
+                "message": msg,
+                "summary": format_save_summary(summary) if summary else "",
+            }
+        )
+
+    @app.route("/api/tasks/<task_id>/dismiss-replacement", methods=["POST"])
+    @require_auth
+    def api_dismiss_replacement(task_id: str) -> Any:
+        user = get_current_user()
+        assert user is not None
+        ok, msg = service.dismiss_task_replacement(
+            task_id,
+            requester=user["username"],
+            is_admin=(user["role"] == "admin"),
+        )
+        if not ok:
+            status = 403 if "仅可操作" in msg else 404
+            return jsonify({"ok": False, "message": msg}), status
+        return jsonify({"ok": True, "message": f"已忽略《{msg}》的替换建议"})
 
     @app.route("/api/run", methods=["POST"])
     @require_admin

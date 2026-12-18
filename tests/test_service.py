@@ -123,6 +123,111 @@ class TestServiceAndCustomSearch(unittest.TestCase):
         called_url = mock_get.call_args[0][0]
         self.assertIn("http://my-api/search?q=", called_url)
 
+    def test_expired_share_triggers_search_notify_and_replace_flow(self) -> None:
+        with TemporaryDirectory() as td:
+            settings = _make_settings(Path(td))
+            store = StateStore(Path(td), initial_cookie="fake=1")
+            store.set_search_urls(pansou_url="http://127.0.0.1:8888")
+            store.set_last_sign_date("2099-01-01")
+            store.add_task(
+                "现在就出发第4季",
+                "https://pan.quark.cn/s/dead111",
+                "/夸克转存/现在就出发第4季",
+            )
+
+            notifier = Notifier(
+                bark_url="https://api.day.app/testkey",
+                tg_bot_token="123:abc",
+                tg_chat_ids={999},
+            )
+            svc = TeleQuarkService(settings, store, notifier)
+
+            expired_summary = SaveSummary(
+                save_path="/夸克转存/现在就出发第4季",
+                errors=["分享链接已失效或需要提取码"],
+                share_expired=True,
+            )
+            synced_new_summary = SaveSummary(
+                save_path="/夸克转存/现在就出发第4季",
+                saved_files=["EP05.mp4"],
+            )
+            search_candidates = [
+                SearchResult(
+                    pwd_id="dead111",
+                    share_url="https://pan.quark.cn/s/dead111",
+                    title="旧失效链接",
+                    date="2026-12-10",
+                    channel="PanSou",
+                ),
+                SearchResult(
+                    pwd_id="alive222",
+                    share_url="https://pan.quark.cn/s/alive222",
+                    title="现在就出发 第四季 4K 更新版",
+                    date="2026-12-18",
+                    channel="PanSou",
+                    item_count=5,
+                    preview="EP05.mp4",
+                ),
+            ]
+
+            mock_quark = MagicMock()
+            mock_quark.check_account.return_value = {"nickname": "test"}
+            mock_quark.daily_sign.return_value = (True, "已签到")
+            mock_quark.save_share_recursive.side_effect = [expired_summary, synced_new_summary]
+
+            with (
+                patch("telequark.service.QuarkClient", return_value=mock_quark),
+                patch.object(svc, "search", return_value=search_candidates),
+                patch.object(notifier, "send_bark") as mock_bark,
+                patch.object(notifier, "send_telegram") as mock_tg,
+            ):
+                report = svc.run_scheduled_sync(manual=False)
+
+                self.assertIn("已找到 1 个可用新源", report)
+                self.assertIn("https://pan.quark.cn/s/alive222", report)
+                self.assertNotIn("https://pan.quark.cn/s/dead111", report)
+
+                tasks = store.list_tasks()
+                pending = tasks[0].get("pending_replacement")
+                self.assertIsNotNone(pending)
+                proposal_id = pending["proposal_id"]
+                self.assertEqual(len(pending["candidates"]), 1)
+                self.assertEqual(
+                    pending["candidates"][0]["share_url"], "https://pan.quark.cn/s/alive222"
+                )
+
+                mock_bark.assert_called_once()
+                bark_title, bark_body = mock_bark.call_args[0][:2]
+                self.assertIn("链接失效", bark_title)
+                self.assertIn("https://pan.quark.cn/s/alive222", bark_body)
+                self.assertIn("是否需要替换", bark_body)
+
+                mock_tg.assert_called_once()
+                tg_text = mock_tg.call_args[0][0]
+                tg_markup = mock_tg.call_args[1]["reply_markup"]
+                self.assertIn("https://pan.quark.cn/s/alive222", tg_text)
+                cb_datas = [btn["callback_data"] for row in tg_markup["inline_keyboard"] for btn in row]
+                self.assertIn(f"rep:{proposal_id}:0", cb_datas)
+                self.assertIn(f"repno:{proposal_id}", cb_datas)
+
+                # Confirm replacement via /replace 1 1 and sync immediately
+                rep_reply = svc.handle_plain_chat_command("feishu:u1", "/replace 1 1")
+                self.assertIn("已替换", rep_reply)
+                self.assertIn("EP05.mp4", rep_reply)
+                updated_task = store.list_tasks()[0]
+                self.assertEqual(updated_task["share_url"], "https://pan.quark.cn/s/alive222")
+                self.assertNotIn("pending_replacement", updated_task)
+
+                # Verify /replace 1 0 dismisses a pending replacement
+                store.set_task_pending_replacement(
+                    updated_task["id"],
+                    updated_task["share_url"],
+                    [{"title": "另一个新源", "share_url": "https://pan.quark.cn/s/alive333"}],
+                )
+                dismiss_reply = svc.handle_plain_chat_command("feishu:u1", "/replace 1 0")
+                self.assertIn("已忽略", dismiss_reply)
+                self.assertNotIn("pending_replacement", store.list_tasks()[0])
+
 
 if __name__ == "__main__":
     unittest.main()

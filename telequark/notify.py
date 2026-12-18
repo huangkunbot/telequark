@@ -39,7 +39,14 @@ class Notifier:
                 f"{urllib.parse.quote(title, safe='')}/"
                 f"{urllib.parse.quote(body, safe='')}"
             )
-            resp = requests.get(url, params={"group": group}, timeout=10)
+            if len(url) > 1500:
+                resp = requests.post(
+                    self.bark_url,
+                    json={"title": title, "body": body, "group": group},
+                    timeout=10,
+                )
+            else:
+                resp = requests.get(url, params={"group": group}, timeout=10)
             return resp.status_code == 200
         except Exception as exc:
             logger.warning("Bark notification failed: %s", exc)
@@ -73,20 +80,23 @@ class Notifier:
             logger.warning("DingTalk webhook notification failed: %s", exc)
             return False
 
-    def send_telegram(self, text: str) -> bool:
+    def send_telegram(self, text: str, reply_markup: dict[str, Any] | None = None) -> bool:
         if not self.tg_bot_token or not self.tg_chat_ids:
             return False
         ok_all = True
         for cid in self.tg_chat_ids:
             try:
+                payload: dict[str, Any] = {
+                    "chat_id": cid,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                }
+                if reply_markup:
+                    payload["reply_markup"] = reply_markup
                 resp = requests.post(
                     f"{self.tg_api_base}/bot{self.tg_bot_token}/sendMessage",
-                    json={
-                        "chat_id": cid,
-                        "text": text,
-                        "parse_mode": "HTML",
-                        "disable_web_page_preview": True,
-                    },
+                    json=payload,
                     proxies=self.proxies,
                     timeout=15,
                 )

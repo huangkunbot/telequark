@@ -56,6 +56,31 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
+def _ensure_task_ids(tasks: list[dict[str, Any]]) -> bool:
+    """Assign a stable short ID to any legacy task missing one."""
+    changed = False
+    for t in tasks:
+        if not t.get("id"):
+            t["id"] = secrets.token_hex(4)
+            changed = True
+    return changed
+
+
+def _can_manage_task(task: dict[str, Any], requester: str | None, is_admin: bool) -> bool:
+    if is_admin:
+        return True
+    owner = str(task.get("added_by") or "admin").lower()
+    return bool(requester and owner == requester.strip().lower())
+
+
+def _find_task_by_key(tasks: list[dict[str, Any]], key: str) -> dict[str, Any] | None:
+    for t in tasks:
+        pending = t.get("pending_replacement") or {}
+        if t.get("id") == key or pending.get("proposal_id") == key:
+            return t
+    return None
+
+
 @dataclass
 class Settings:
     # Core & storage
@@ -211,6 +236,8 @@ class StateStore:
                     changed = True
                 if "users" not in data:
                     data["users"] = []
+                    changed = True
+                if _ensure_task_ids(data.setdefault("tasks", [])):
                     changed = True
                 if changed:
                     self._write_json(self.state_file, data)
@@ -460,6 +487,7 @@ class StateStore:
                     return False, "该分享链接已在每日追更列表中"
             tasks.append(
                 {
+                    "id": secrets.token_hex(4),
                     "name": name,
                     "share_url": share_url,
                     "save_path": save_path,
@@ -470,6 +498,82 @@ class StateStore:
             )
             self._write_json(self.state_file, data)
             return True, "已加入每日追更列表"
+
+    def set_task_pending_replacement(
+        self, task_id: str, old_share_url: str, candidates: list[dict[str, Any]]
+    ) -> str | None:
+        with self._lock:
+            data = self._read_json(self.state_file, {"tasks": []})
+            tasks = data.get("tasks", [])
+            _ensure_task_ids(tasks)
+            target = next(
+                (t for t in tasks if (task_id and t.get("id") == task_id) or t.get("share_url") == old_share_url),
+                None,
+            )
+            if not target:
+                return None
+            proposal_id = secrets.token_hex(4)
+            target["pending_replacement"] = {
+                "proposal_id": proposal_id,
+                "old_share_url": old_share_url,
+                "detected_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "candidates": candidates,
+            }
+            self._write_json(self.state_file, data)
+            return proposal_id
+
+    def clear_task_pending_replacement(
+        self,
+        key: str,
+        *,
+        requester: str | None = None,
+        is_admin: bool = True,
+    ) -> tuple[bool, str]:
+        with self._lock:
+            data = self._read_json(self.state_file, {"tasks": []})
+            tasks = data.get("tasks", [])
+            task = _find_task_by_key(tasks, key)
+            if not task:
+                return False, "未找到该任务"
+            if not _can_manage_task(task, requester, is_admin):
+                return False, "仅可操作自己添加的追更任务"
+            task.pop("pending_replacement", None)
+            self._write_json(self.state_file, data)
+            return True, str(task.get("name", ""))
+
+    def replace_task_share_url(
+        self,
+        key: str,
+        candidate_index: int = 0,
+        *,
+        new_share_url: str = "",
+        requester: str | None = None,
+        is_admin: bool = True,
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        with self._lock:
+            data = self._read_json(self.state_file, {"tasks": []})
+            tasks = data.get("tasks", [])
+            task = _find_task_by_key(tasks, key)
+            if not task:
+                return False, "未找到该任务或替换请求已过期", None
+            if not _can_manage_task(task, requester, is_admin):
+                return False, "仅可操作自己添加的追更任务", None
+
+            target_url = new_share_url.strip()
+            if not target_url:
+                pending = task.get("pending_replacement") or {}
+                cands = pending.get("candidates") or []
+                if not (0 <= candidate_index < len(cands)):
+                    return False, "候选链接已失效或不存在", None
+                target_url = str(cands[candidate_index].get("share_url", "")).strip()
+                if not target_url:
+                    return False, "候选链接已失效或不存在", None
+
+            task["share_url"] = target_url
+            task["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            task.pop("pending_replacement", None)
+            self._write_json(self.state_file, data)
+            return True, f"已替换《{task.get('name', '')}》的分享链接", dict(task)
 
     def remove_task(
         self,

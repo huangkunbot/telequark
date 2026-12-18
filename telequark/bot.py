@@ -230,14 +230,24 @@ class TeleQuarkBot:
                 f"<b>{idx}.</b> {html.escape(t.get('name', ''))}\n"
                 f"    📂 <code>{html.escape(t.get('save_path', ''))}</code>"
             )
-            buttons.append(
-                [
+            row_btns: list[dict[str, str]] = []
+            pending = t.get("pending_replacement") or {}
+            cands = pending.get("candidates") or []
+            if cands and pending.get("proposal_id"):
+                lines.append(f"    ⚠️ 原链接已失效，已找到 {len(cands)} 个可用新源")
+                row_btns.append(
                     {
-                        "text": f"🗑 删除 {idx}. {str(t.get('name', ''))[:16]}",
-                        "callback_data": f"deltask:{idx-1}",
+                        "text": f"🔄 替换 {idx} 为新源1",
+                        "callback_data": f"rep:{pending['proposal_id']}:0",
                     }
-                ]
+                )
+            row_btns.append(
+                {
+                    "text": f"🗑 删除 {idx}. {str(t.get('name', ''))[:16]}",
+                    "callback_data": f"deltask:{idx-1}",
+                }
             )
+            buttons.append(row_btns)
         self.send_msg(chat_id, "\n".join(lines), {"inline_keyboard": buttons})
 
     def _handle_channels(self, chat_id: int) -> None:
@@ -314,6 +324,48 @@ class TeleQuarkBot:
                 self.edit_msg(chat_id, msg_id, f"🗑 已从每日追更移除：<b>{html.escape(name)}</b>")
             else:
                 self.edit_msg(chat_id, msg_id, "❌ 未找到该追更任务。")
+            return
+
+        if data.startswith("repno:"):
+            proposal_id = data.split(":", 1)[1]
+            ok, msg_txt = self.service.dismiss_task_replacement(proposal_id)
+            self.answer_cb(cb_id, "已忽略" if ok else "操作失败")
+            if ok:
+                self.edit_msg(
+                    chat_id,
+                    msg_id,
+                    f"👌 已暂不替换《<b>{html.escape(msg_txt)}</b>》的链接（保留原任务）。",
+                )
+            else:
+                self.edit_msg(chat_id, msg_id, f"❌ {html.escape(msg_txt)}")
+            return
+
+        if data.startswith("rep:"):
+            parts = data.split(":")
+            if len(parts) != 3 or not parts[2].isdigit():
+                self.answer_cb(cb_id, "参数无效")
+                return
+            _, proposal_id, idx_str = parts
+            self.answer_cb(cb_id, "正在替换并同步...")
+            self.edit_msg(chat_id, msg_id, "⏳ 正在替换追更链接并立即同步...")
+            ok, msg_txt, summary = self.service.apply_task_replacement(
+                proposal_id, int(idx_str), sync_now=True
+            )
+            if not ok:
+                self.edit_msg(chat_id, msg_id, f"❌ {html.escape(msg_txt)}")
+            elif summary is None:
+                self.edit_msg(chat_id, msg_id, f"⚠️ {html.escape(msg_txt)}")
+            else:
+                icon = "✅" if not summary.errors else "⚠️"
+                body = format_save_summary(summary)
+                self.edit_msg(
+                    chat_id,
+                    msg_id,
+                    f"{icon} <b>{html.escape(msg_txt)}</b>\n"
+                    f"📂 目录：<code>{html.escape(summary.save_path)}</code>\n"
+                    f"📺 去 NAS 影视墙刷新即可观看\n\n"
+                    f"<pre>{html.escape(body)}</pre>",
+                )
             return
 
         if data.startswith("once:") or data.startswith("sub:"):
@@ -408,6 +460,9 @@ class TeleQuarkBot:
             rid = sent.get("result", {}).get("message_id")
             report = self.service.run_scheduled_sync(manual=True)
             self.edit_msg(chat_id, rid, f"<b>追更执行结果</b>\n<pre>{html.escape(report)}</pre>")
+            for ev in self.service.last_expired_events:
+                tg_html, kb = self.service.build_replacement_tg_message(ev)
+                self.send_msg(chat_id, tg_html, kb)
         elif text.startswith("/sign"):
             self._handle_sign(chat_id)
         elif text.startswith("/channels"):
