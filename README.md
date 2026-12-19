@@ -84,6 +84,14 @@ docker run -d \
   ghcr.io/huangkunbot/telequark:latest
 ```
 
+### 🇨🇳 国内网络加速拉取 & 纯内网追更说明
+
+- **国内加速拉取镜像（无需代理/新账号）**：由于 Docker 传统的 `registry-mirrors` 仅对 Docker Hub 生效，国内直拉 `ghcr.io` 如遇缓慢或超时，只需将命令中的 `ghcr.io` 替换为以下公共代理前缀之一：
+  - **南京大学开源镜像站**：`ghcr.nju.edu.cn/huangkunbot/telequark:latest`
+  - **DaoCloud 公共加速**：`ghcr.m.daocloud.io/huangkunbot/telequark:latest`
+  - 使用 Docker Compose 时，也可直接在 `.env` 中设置 `IMAGE_REGISTRY=ghcr.nju.edu.cn`（或 `ghcr.m.daocloud.io`）再执行 `docker compose up -d`。
+- **纯国内宽带完整可用**：夸克定时追更/签到、内置手机 Web 面板（零外部 CDN）、豆瓣热门海报墙、飞书/钉钉长连接机器人及 Bark 推送全部国内直连；纯国内环境直接粘贴夸克分享链接追更或接入国内直连的 `PANSOU_URL` / `CUSTOM_SEARCH_URL` 即可（无需开启 Telegram 机器人或配置 TG 频道）。
+
 ---
 
 ## 📱 四种交互方式配置指南（按需选 1 个或多个）

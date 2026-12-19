@@ -1,6 +1,7 @@
 services:
   telequark:
-    image: ghcr.io/huangkunbot/telequark:latest
+    # 国内网络若拉取 ghcr.io 较慢，可在 .env 设置 IMAGE_REGISTRY=ghcr.nju.edu.cn 或 ghcr.m.daocloud.io
+    image: ${IMAGE_REGISTRY:-ghcr.io}/huangkunbot/telequark:latest
     container_name: telequark
     restart: unless-stopped
     ports:
