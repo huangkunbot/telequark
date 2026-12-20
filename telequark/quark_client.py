@@ -17,6 +17,20 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
+VIDEO_EXTENSIONS = {
+    ".mp4",
+    ".mkv",
+    ".avi",
+    ".mov",
+    ".flv",
+    ".wmv",
+    ".ts",
+    ".m2ts",
+    ".webm",
+    ".rmvb",
+    ".mpg",
+    ".mpeg",
+}
 
 
 class QuarkAuthError(RuntimeError):
@@ -30,6 +44,8 @@ class ShareInfo:
     pdir_fid: str
     stoken: str
     items: list[dict[str, Any]] = field(default_factory=list)
+    video_count: int = 0
+    sample_file: str = ""
 
     @property
     def preview_name(self) -> str:
@@ -189,6 +205,49 @@ class QuarkClient:
             stoken=stoken,
             items=items,
         )
+
+    def inspect_share_deep(
+        self, share_url: str, *, max_depth: int = 2, max_dir_probes: int = 6
+    ) -> ShareInfo | None:
+        """Inspect a share and pierce wrapper folders to count real video files and sample filename."""
+        info = self.inspect_share(share_url)
+        if not info:
+            return None
+
+        video_files: list[str] = []
+        other_files: list[str] = []
+        queue: list[tuple[list[dict[str, Any]], int]] = [(info.items, 0)]
+        probes = 0
+
+        while queue:
+            entries, depth = queue.pop(0)
+            for item in entries:
+                fname = str(item.get("file_name", ""))
+                if item.get("dir"):
+                    if depth < max_depth and probes < max_dir_probes:
+                        probes += 1
+                        try:
+                            sub_items = self.list_share_dir(
+                                info.pwd_id, info.stoken, str(item["fid"])
+                            )
+                        except Exception:
+                            sub_items = []
+                        if sub_items:
+                            queue.append((sub_items, depth + 1))
+                else:
+                    _, ext = os.path.splitext(fname.lower())
+                    if ext in VIDEO_EXTENSIONS:
+                        video_files.append(fname)
+                    elif fname:
+                        other_files.append(fname)
+
+        info.video_count = len(video_files) if video_files else len(other_files)
+        info.sample_file = (
+            video_files[0]
+            if video_files
+            else (other_files[0] if other_files else info.preview_name)
+        )
+        return info
 
     def list_share_dir(self, pwd_id: str, stoken: str, pdir_fid: str = "0") -> list[dict[str, Any]]:
         """List all items in a Quark share directory (paginated)."""

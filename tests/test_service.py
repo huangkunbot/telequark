@@ -228,6 +228,63 @@ class TestServiceAndCustomSearch(unittest.TestCase):
                 self.assertIn("已忽略", dismiss_reply)
                 self.assertNotIn("pending_replacement", store.list_tasks()[0])
 
+    def test_batch_save_all_and_subscribe_via_chat(self) -> None:
+        with TemporaryDirectory() as td:
+            settings = _make_settings(Path(td))
+            store = StateStore(Path(td), initial_cookie="fake=1")
+            store.set_search_urls(pansou_url="http://127.0.0.1:8888")
+            svc = TeleQuarkService(settings, store, Notifier())
+
+            fake_items = [
+                SearchResult(
+                    pwd_id="pack2",
+                    share_url="https://pan.quark.cn/s/pack2",
+                    title="喜人奇妙夜 合集",
+                    date="2026-12-19",
+                    channel="CH1",
+                    relevance=4,
+                    item_count=1,
+                    video_count=2,
+                    preview="第01期上.mp4",
+                ),
+                SearchResult(
+                    pwd_id="single1",
+                    share_url="https://pan.quark.cn/s/single1",
+                    title="喜人奇妙夜 最新",
+                    date="2026-12-20",
+                    channel="CH2",
+                    relevance=4,
+                    item_count=1,
+                    video_count=1,
+                    preview="第02期下.mkv",
+                ),
+            ]
+            mock_quark = MagicMock()
+            mock_quark.save_share_recursive.side_effect = [
+                SaveSummary(save_path="/夸克转存/喜人奇妙夜", saved_files=["第01期上.mp4", "第01期下.mp4"]),
+                SaveSummary(
+                    save_path="/夸克转存/喜人奇妙夜",
+                    saved_files=["第01期下.mp4", "第02期下.mkv"],
+                    skipped_existing=1,
+                ),
+            ]
+            with (
+                patch.object(svc, "search", return_value=fake_items),
+                patch.object(svc, "get_quark", return_value=mock_quark),
+            ):
+                r1 = svc.handle_plain_chat_command("feishu:u1", "喜人奇妙夜")
+                self.assertIn("🎬2集(合集)", r1)
+                self.assertIn("回复【all】合并存全部", r1)
+
+                r2 = svc.handle_plain_chat_command("feishu:u1", "all+")
+                self.assertIn("合并转存全部 2 源并加入每日追更完成", r2)
+                self.assertIn("新增转存 3 个文件", r2)
+                self.assertIn("第01期上.mp4", r2)
+                self.assertIn("第02期下.mkv", r2)
+                tasks = store.list_tasks()
+                self.assertEqual(len(tasks), 1)
+                self.assertEqual(tasks[0]["share_url"], "https://pan.quark.cn/s/pack2")
+
 
 if __name__ == "__main__":
     unittest.main()

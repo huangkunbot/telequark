@@ -99,10 +99,14 @@ class TeleQuarkService:
             m_pwd = re.search(r"(?:提取码|密码|口令)\s*[:：]?\s*([A-Za-z0-9]{4})\b", raw_text)
             if m_pwd:
                 share_url += f"?pwd={m_pwd.group(1)}"
-        info = self.get_quark().inspect_share(share_url)
+        qk = self.get_quark()
+        inspector = getattr(qk, "inspect_share_deep", qk.inspect_share)
+        info = inspector(share_url)
         if not info:
             return None
-        name = sanitize_folder_name(info.preview_name or "夸克分享资源")
+        sample = getattr(info, "sample_file", "") or info.preview_name
+        v_cnt = getattr(info, "video_count", 0) or len(info.items)
+        name = sanitize_folder_name(info.preview_name or sample or "夸克分享资源")
         return SearchResult(
             pwd_id=info.pwd_id,
             share_url=share_url,
@@ -110,7 +114,8 @@ class TeleQuarkService:
             date=time.strftime("%Y-%m-%d"),
             channel="直接链接",
             item_count=len(info.items),
-            preview=info.preview_name[:35],
+            video_count=v_cnt,
+            preview=sample[:42],
         )
 
     def save_or_subscribe(
@@ -134,6 +139,68 @@ class TeleQuarkService:
             exclude_extensions=self.settings.exclude_extensions,
         )
         return save_path, summary, sub_msg
+
+    def save_batch_or_subscribe(
+        self,
+        title_or_keyword: str,
+        share_urls: list[str],
+        *,
+        subscribe: bool = False,
+        added_by: str = "admin",
+    ) -> tuple[str, SaveSummary, str]:
+        """Merge files from multiple shares into one folder with dedup and optional subscribe."""
+        unique_urls: list[str] = []
+        seen: set[str] = set()
+        for u in share_urls:
+            cu = str(u or "").strip()
+            if cu and cu not in seen:
+                seen.add(cu)
+                unique_urls.append(cu)
+
+        folder = sanitize_folder_name(title_or_keyword)
+        save_path = f"{self.settings.save_base_dir}/{folder}"
+        merged = SaveSummary(save_path=save_path)
+        if not unique_urls:
+            merged.errors.append("未提供有效分享链接")
+            return save_path, merged, ""
+
+        quark = self.get_quark()
+        best_clean_url = ""
+        best_alive_url = ""
+
+        for idx, url in enumerate(unique_urls, 1):
+            try:
+                part = quark.save_share_recursive(
+                    url,
+                    save_path,
+                    exclude_keywords=self.settings.exclude_keywords,
+                    exclude_extensions=self.settings.exclude_extensions,
+                )
+            except QuarkAuthError:
+                raise
+            except Exception as exc:
+                logger.warning("Batch save source %d failed (%s): %s", idx, url, exc)
+                merged.errors.append(f"源{idx}: {exc}")
+                continue
+
+            for fname in part.saved_files:
+                if fname not in merged.saved_files:
+                    merged.saved_files.append(fname)
+            merged.skipped_existing += part.skipped_existing
+            merged.skipped_filtered += part.skipped_filtered
+            if part.errors:
+                merged.errors.extend(f"源{idx}: {err}" for err in part.errors)
+            if not part.share_expired:
+                if not best_alive_url:
+                    best_alive_url = url
+                if not part.errors and not best_clean_url:
+                    best_clean_url = url
+
+        sub_msg = ""
+        if subscribe:
+            chosen_url = best_clean_url or best_alive_url or unique_urls[0]
+            _, sub_msg = self.store.add_task(folder, chosen_url, save_path, added_by=added_by)
+        return save_path, merged, sub_msg
 
     def find_replacement_candidates(
         self, task_name: str, old_share_url: str, *, limit: int = 3
@@ -513,6 +580,33 @@ class TeleQuarkService:
             _, msg = self.store.remove_channel(parts[1])
             return f"📡 {msg}"
 
+        # Batch reply: "all" / "全部" (merge save all) or "all+" / "全部+" / "全部追更"
+        m_all = re.fullmatch(r"(?:all|全部)\s*(\+|追更)?", text, re.IGNORECASE)
+        if m_all:
+            subscribe = bool(m_all.group(1))
+            with self._cache_lock:
+                entry = self._user_cache.get(user_key)
+            if not entry or (time.time() - entry["ts"] > 1800):
+                return "⏳ 上次搜索结果已过期，请重新发送片名或夸克链接。"
+            items_all: list[SearchResult] = entry["items"]
+            try:
+                save_path, summary, sub_msg = self.save_batch_or_subscribe(
+                    entry["keyword"],
+                    [it.share_url for it in items_all],
+                    subscribe=subscribe,
+                )
+                label = f"合并转存全部 {len(items_all)} 源并加入每日追更" if subscribe else f"合并转存全部 {len(items_all)} 源"
+                sub_line = f"\n🔁 {sub_msg}（定时：{self.settings.cron_schedule}）" if subscribe else ""
+                icon = "✅" if not summary.errors else "⚠️"
+                return (
+                    f"{icon} {label}完成！\n"
+                    f"📂 目录：{save_path}{sub_line}\n"
+                    f"📺 去 NAS 影视墙刷新即可观看\n\n"
+                    f"{format_save_summary(summary)}"
+                )
+            except Exception as exc:
+                return f"❌ 合并转存出错：{exc}"
+
         # Selection reply: "1" (save once) or "1+" / "1 追更" (save + subscribe)
         m_sel = re.fullmatch(r"([1-9]|10)\s*(\+|追更)?", text)
         if m_sel:
@@ -554,7 +648,7 @@ class TeleQuarkService:
                 self._user_cache[user_key] = {"ts": time.time(), "keyword": res.title, "items": [res]}
             return (
                 f"🔗 已识别有效夸克链接\n"
-                f"1. {res.preview or res.title}（共 {res.item_count} 项）\n"
+                f"1. {res.preview or res.title}（🎬{res.video_count or res.item_count}集）\n"
                 f"📂 保存路径：{self.settings.save_base_dir}/{res.title}\n\n"
                 f"👉 回复【1】单次转存，回复【1+】转存并加入每日追更"
             )
@@ -579,14 +673,23 @@ class TeleQuarkService:
             self._user_cache[user_key] = {"ts": time.time(), "keyword": text, "items": items}
 
         folder = sanitize_folder_name(text)
-        lines = [f"🎬「{text}」找到 {len(items)} 个可用夸克资源："]
+        lines = [f"🎬「{text}」找到 {len(items)} 个可用夸克资源（已优先排序合集）："]
         for i, it in enumerate(items, 1):
-            extra = f" · {it.item_count}项" if it.item_count else ""
+            cnt = it.video_count or it.item_count
+            if cnt >= 2:
+                extra = f" · 🎬{cnt}集(合集)"
+            elif cnt == 1:
+                extra = " · 🎬1集(单期)"
+            else:
+                extra = ""
             if it.preview:
                 extra += f"（{it.preview}）"
             lines.append(f"{i}. {it.title}\n   📅 {it.date} · {it.channel}{extra}")
         lines.append(f"\n📂 保存目录：{self.settings.save_base_dir}/{folder}")
-        lines.append("👉 回复数字【1】单次转存，回复【1+】转存并加入每日追更")
+        if len(items) >= 2:
+            lines.append("👉 回复【1】存第1个、【1+】存并追更；回复【all】合并存全部、【all+】全部存并追更")
+        else:
+            lines.append("👉 回复数字【1】单次转存，回复【1+】转存并加入每日追更")
         return "\n".join(lines)
 
     def _handle_replace_command(self, text: str) -> str:

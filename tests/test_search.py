@@ -3,11 +3,13 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
+from telequark.quark_client import ShareInfo
 from telequark.search import (
     compute_relevance,
     parse_channel_html,
     parse_query,
     search_pansou,
+    search_quark_links,
     season_matches_text,
 )
 
@@ -89,6 +91,61 @@ class TestSearch(unittest.TestCase):
         self.assertEqual(len(res), 1)
         self.assertEqual(res[0].pwd_id, "pan11111")
         self.assertEqual(res[0].share_url, "https://pan.quark.cn/s/pan11111?pwd=ab12")
+
+    def test_search_quark_links_prioritizes_multi_episode_collections(self) -> None:
+        from telequark.search import SearchResult
+
+        single = SearchResult(
+            pwd_id="single1",
+            share_url="https://pan.quark.cn/s/single1",
+            title="喜人奇妙夜 最新单期",
+            date="2026-12-20",
+            channel="CH1",
+            relevance=4,
+        )
+        pack = SearchResult(
+            pwd_id="pack5",
+            share_url="https://pan.quark.cn/s/pack5",
+            title="喜人奇妙夜 合集",
+            date="2026-12-19",
+            channel="CH2",
+            relevance=4,
+        )
+        fake_quark = MagicMock()
+        fake_quark.cookie = "fake=1"
+
+        def fake_deep(url: str) -> ShareInfo:
+            if "single1" in url:
+                return ShareInfo(
+                    pwd_id="single1",
+                    passcode="",
+                    pdir_fid="0",
+                    stoken="s1",
+                    items=[{"fid": "d1", "file_name": "壳1", "dir": True}],
+                    video_count=1,
+                    sample_file="第02期下.mkv",
+                )
+            return ShareInfo(
+                pwd_id="pack5",
+                passcode="",
+                pdir_fid="0",
+                stoken="s2",
+                items=[{"fid": "d2", "file_name": "壳2", "dir": True}],
+                video_count=5,
+                sample_file="第01期上.mp4",
+            )
+
+        fake_quark.inspect_share_deep.side_effect = fake_deep
+        with patch("telequark.search.search_pansou", return_value=[single, pack]):
+            out = search_quark_links(
+                "喜人奇妙夜",
+                [],
+                quark_client=fake_quark,
+                pansou_url="http://127.0.0.1:8888",
+            )
+        self.assertEqual([r.pwd_id for r in out], ["pack5", "single1"])
+        self.assertEqual(out[0].video_count, 5)
+        self.assertEqual(out[0].preview, "第01期上.mp4")
 
 
 if __name__ == "__main__":

@@ -72,6 +72,29 @@ class TestQuarkHelpers(unittest.TestCase):
             self.assertEqual(summary.errors, [])
             mock_save.assert_called_once_with("pwd1", "st1", "dst_fid", ["f2"], ["t2"])
 
+    def test_inspect_share_deep_counts_nested_videos(self) -> None:
+        client = QuarkClient("fake_cookie=1")
+        root_share = ShareInfo(
+            pwd_id="pwd_nest",
+            passcode="",
+            pdir_fid="0",
+            stoken="st_nest",
+            items=[{"fid": "dir1", "file_name": "防和谐壳目录", "dir": True}],
+        )
+        nested_items = [
+            {"fid": "v1", "file_name": "EP01_4K.mkv", "dir": False},
+            {"fid": "v2", "file_name": "EP02_4K.mp4", "dir": False},
+            {"fid": "n1", "file_name": "说明.txt", "dir": False},
+        ]
+        with (
+            patch.object(client, "inspect_share", return_value=root_share),
+            patch.object(client, "list_share_dir", return_value=nested_items),
+        ):
+            info = client.inspect_share_deep("https://pan.quark.cn/s/pwd_nest")
+        self.assertIsNotNone(info)
+        self.assertEqual(info.video_count, 2)
+        self.assertEqual(info.sample_file, "EP01_4K.mkv")
+
 
 if __name__ == "__main__":
     unittest.main()

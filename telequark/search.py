@@ -47,6 +47,7 @@ class SearchResult:
     channel: str
     relevance: int = 0
     item_count: int = 0
+    video_count: int = 0
     preview: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -58,6 +59,7 @@ class SearchResult:
             "channel": self.channel,
             "relevance": self.relevance,
             "item_count": self.item_count,
+            "video_count": self.video_count,
             "preview": self.preview,
         }
 
@@ -372,11 +374,13 @@ def search_quark_links(
 
     def _check(cand: SearchResult) -> SearchResult | None:
         try:
-            info = quark_client.inspect_share(cand.share_url)
+            inspector = getattr(quark_client, "inspect_share_deep", quark_client.inspect_share)
+            info = inspector(cand.share_url)
             if not info:
                 return None
             cand.item_count = len(info.items)
-            cand.preview = info.preview_name[:35]
+            cand.video_count = getattr(info, "video_count", 0) or len(info.items)
+            cand.preview = (getattr(info, "sample_file", "") or info.preview_name)[:42]
             return cand
         except Exception:
             return None
@@ -389,5 +393,13 @@ def search_quark_links(
             if res is not None:
                 verified.append(res)
 
-    verified.sort(key=lambda x: (x.relevance, x.date), reverse=True)
+    verified.sort(
+        key=lambda x: (
+            x.relevance,
+            1 if x.video_count >= 2 else 0,
+            x.video_count,
+            x.date,
+        ),
+        reverse=True,
+    )
     return verified[:max_results]

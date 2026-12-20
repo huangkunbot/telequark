@@ -157,10 +157,23 @@ class TeleQuarkBot:
             self._cache[cid] = {"ts": time.time(), "keyword": keyword, "items": items}
 
         folder = sanitize_folder_name(keyword)
-        lines = [f"🎬 <b>「{html.escape(keyword)}」</b> 找到 {len(items)} 个可用夸克资源：\n"]
+        lines = [f"🎬 <b>「{html.escape(keyword)}」</b> 找到 {len(items)} 个可用夸克资源（已优先排序合集）：\n"]
         buttons: list[list[dict[str, str]]] = []
+        if len(items) >= 2:
+            buttons.append(
+                [
+                    {"text": f"📦 合并存全部({len(items)}源)", "callback_data": f"all:{cid}"},
+                    {"text": "📦 全部存并追更", "callback_data": f"allsub:{cid}"},
+                ]
+            )
         for idx, it in enumerate(items, 1):
-            extra = f" · 📦{it.item_count}项" if it.item_count else ""
+            cnt = it.video_count or it.item_count
+            if cnt >= 2:
+                extra = f" · 🎬{cnt}集(合集)"
+            elif cnt == 1:
+                extra = " · 🎬1集(单期)"
+            else:
+                extra = ""
             if it.preview:
                 extra += f"（{html.escape(it.preview)}）"
             lines.append(
@@ -177,7 +190,7 @@ class TeleQuarkBot:
         lines.append(
             f"\n📂 保存目录：<code>{html.escape(self.settings.save_base_dir)}/{html.escape(folder)}</code>"
         )
-        lines.append("💡 完结剧/电影点「⚡存一次」，连载综艺/热播剧点「🔁加追更」")
+        lines.append("💡 单链接可能只有最新期；点上方「📦 合并存全部」可自动去重收齐本季所有存活期数")
         self.edit_msg(chat_id, msg_id, "\n".join(lines), {"inline_keyboard": buttons})
 
     def _handle_direct_link(self, chat_id: int, raw_text: str) -> None:
@@ -209,7 +222,7 @@ class TeleQuarkBot:
             chat_id,
             msg_id,
             f"🔗 <b>已识别有效夸克链接</b>\n"
-            f"📦 内容：{html.escape(item.preview or item.title)}（共 {item.item_count} 项）\n"
+            f"📦 内容：{html.escape(item.preview or item.title)}（🎬{item.video_count or item.item_count}集）\n"
             f"📂 保存路径：<code>{html.escape(self.settings.save_base_dir)}/{html.escape(item.title)}</code>\n\n"
             f"请选择操作：",
             kb,
@@ -366,6 +379,57 @@ class TeleQuarkBot:
                     f"📺 去 NAS 影视墙刷新即可观看\n\n"
                     f"<pre>{html.escape(body)}</pre>",
                 )
+            return
+
+        if data.startswith("all:") or data.startswith("allsub:"):
+            mode, cid = data.split(":", 1)
+            with self._cache_lock:
+                entry = self._cache.get(cid)
+            if not entry or not entry.get("items"):
+                self.answer_cb(cb_id, "搜索结果已过期，请重新发片名")
+                return
+            items_all: list[SearchResult] = entry["items"]
+            subscribe = mode == "allsub"
+            action_label = (
+                f"合并转存全部 {len(items_all)} 源并加入追更"
+                if subscribe
+                else f"合并转存全部 {len(items_all)} 源"
+            )
+            folder = sanitize_folder_name(entry["keyword"])
+            preview_path = f"{self.settings.save_base_dir}/{folder}"
+            self.answer_cb(cb_id, "正在合并转存...")
+            self.edit_msg(
+                chat_id,
+                msg_id,
+                f"⏳ 正在执行 <b>{action_label}</b>...\n"
+                f"📂 <code>{html.escape(preview_path)}</code>",
+            )
+            try:
+                save_path, summary, sub_msg = self.service.save_batch_or_subscribe(
+                    entry["keyword"],
+                    [it.share_url for it in items_all],
+                    subscribe=subscribe,
+                )
+                sub_note = (
+                    f"\n🔁 {sub_msg}（定时：<code>{html.escape(self.settings.cron_schedule)}</code>）"
+                    if subscribe
+                    else ""
+                )
+                body = format_save_summary(summary)
+                icon = "✅" if not summary.errors else "⚠️"
+                self.edit_msg(
+                    chat_id,
+                    msg_id,
+                    f"{icon} <b>{action_label}完成！</b>\n"
+                    f"📂 目录：<code>{html.escape(save_path)}</code>{sub_note}\n"
+                    f"📺 去 NAS 影视墙刷新即可观看\n\n"
+                    f"<pre>{html.escape(body)}</pre>",
+                )
+            except QuarkAuthError as exc:
+                self.edit_msg(chat_id, msg_id, f"⚠️ {html.escape(str(exc))}")
+            except Exception as exc:
+                logger.exception("Batch save failed for %s", entry["keyword"])
+                self.edit_msg(chat_id, msg_id, f"❌ 合并转存出错：{html.escape(str(exc))}")
             return
 
         if data.startswith("once:") or data.startswith("sub:"):

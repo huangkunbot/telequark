@@ -369,21 +369,63 @@ async function doSearch() {
       box.innerHTML = `<div class="card hint">😕 未找到「${esc(q)}」的可用夸克资源。可换个简称，或直接粘贴夸克分享链接。</div>`;
       return;
     }
-    box.innerHTML = `<div class="card"><div><strong>找到 ${currentItems.length} 个可用夸克资源</strong> <span class="badge">${esc(res.save_path_preview)}</span></div>` +
-      currentItems.map((it, idx) => `
+    const batchBar = currentItems.length >= 2 ? `
+      <div class="item" style="border:1px solid rgba(56,189,248,.35);background:rgba(56,189,248,.08);">
+        <div class="item-title">📦 想收齐当季往期？可一键合并本次所有 ${currentItems.length} 个可用源</div>
+        <div class="meta" style="margin:4px 0 8px;">自动按文件名去重并过滤广告花絮，并优先选取最佳合集作为追更源</div>
+        <div class="actions">
+          <button class="btn-green" onclick="doSaveBatch(false, this)">📦 合并转存全部 (${currentItems.length} 源)</button>
+          <button class="btn-amber" onclick="doSaveBatch(true, this)">📦 全部转存并追更</button>
+        </div>
+        <div id="batchOut"></div>
+      </div>` : '';
+    box.innerHTML = `<div class="card"><div><strong>找到 ${currentItems.length} 个可用夸克资源（已优先排序合集）</strong> <span class="badge">${esc(res.save_path_preview)}</span></div>` +
+      batchBar +
+      currentItems.map((it, idx) => {
+        const cnt = it.video_count || it.item_count || 0;
+        const cntLabel = cnt >= 2 ? `🎬 ${cnt} 集（合集）` : (cnt === 1 ? '🎬 1 集（单期）' : '');
+        return `
         <div class="item" id="res-${idx}">
           <div class="item-title">${idx+1}. ${esc(it.title)}</div>
-          <div class="meta">📅 ${esc(it.date)} · ${esc(it.channel)}${it.item_count ? ' · 📦 '+it.item_count+'项' : ''}${it.preview ? '（'+esc(it.preview)+'）' : ''}</div>
+          <div class="meta">📅 ${esc(it.date)} · ${esc(it.channel)}${cntLabel ? ' · '+cntLabel : ''}${it.preview ? '（'+esc(it.preview)+'）' : ''}</div>
           <div class="actions">
             <button class="btn-green" onclick="doSave(${idx}, false, this)">⚡ 存一次</button>
             <button class="btn-amber" onclick="doSave(${idx}, true, this)">🔁 存并追更</button>
           </div>
           <div class="save-out"></div>
-        </div>`).join('') + '</div>';
+        </div>`;
+      }).join('') + '</div>';
   } catch (e) {
     box.innerHTML = `<div class="card hint">❌ 请求失败：${esc(e.message)}</div>`;
   } finally {
     btn.disabled = false; btn.textContent = '搜索';
+  }
+}
+
+async function doSaveBatch(subscribe, btn) {
+  if (!currentItems.length) return;
+  const out = document.getElementById('batchOut');
+  btn.disabled = true;
+  if (out) out.innerHTML = '<pre>⏳ 正在合并转存全部可用源到夸克网盘（自动去重）...</pre>';
+  try {
+    const res = await api('/api/save-batch', {
+      method: 'POST',
+      body: JSON.stringify({
+        keyword: currentKeyword,
+        share_urls: currentItems.map(it => it.share_url),
+        subscribe
+      })
+    });
+    if (res.ok || res.saved_count > 0) {
+      toast(subscribe ? '已合并转存并加入每日追更！' : '合并转存完成！');
+      if (out) out.innerHTML = `<pre>✅ 目录：${esc(res.save_path)}${res.sub_msg ? '\\n🔁 ' + esc(res.sub_msg) : ''}\\n${esc(res.summary)}</pre>`;
+    } else {
+      if (out) out.innerHTML = `<pre>❌ ${esc(res.message || res.summary)}</pre>`;
+    }
+  } catch (e) {
+    if (out) out.innerHTML = `<pre>❌ ${esc(e.message)}</pre>`;
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -836,6 +878,38 @@ def create_web_app(service: TeleQuarkService) -> Flask:
         except Exception as exc:
             logger.exception("Web save failed")
             return jsonify({"ok": False, "message": f"转存出错：{exc}"})
+
+    @app.route("/api/save-batch", methods=["POST"])
+    @require_auth
+    def api_save_batch() -> Any:
+        body = request.get_json(silent=True) or {}
+        keyword = str(body.get("keyword", "")).strip()
+        raw_urls = body.get("share_urls") or []
+        share_urls = [str(u).strip() for u in raw_urls if str(u).strip()] if isinstance(raw_urls, list) else []
+        subscribe = bool(body.get("subscribe", False))
+        if not keyword or not share_urls:
+            return jsonify({"ok": False, "message": "缺少片名或分享链接列表"})
+        user = get_current_user()
+        added_by = user["username"] if user else "admin"
+        try:
+            save_path, summary, sub_msg = service.save_batch_or_subscribe(
+                keyword, share_urls, subscribe=subscribe, added_by=added_by
+            )
+            return jsonify(
+                {
+                    "ok": not summary.errors,
+                    "saved_count": len(summary.saved_files),
+                    "save_path": save_path,
+                    "sub_msg": sub_msg,
+                    "summary": format_save_summary(summary),
+                    "message": "; ".join(summary.errors) if summary.errors else "ok",
+                }
+            )
+        except QuarkAuthError as exc:
+            return jsonify({"ok": False, "message": str(exc)})
+        except Exception as exc:
+            logger.exception("Web batch save failed")
+            return jsonify({"ok": False, "message": f"合并转存出错：{exc}"})
 
     @app.route("/api/tasks", methods=["GET"])
     @require_auth
